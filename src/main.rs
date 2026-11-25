@@ -34,6 +34,8 @@ const TOOLBAR_REVEAL: f32 = 10.0;
 const LINK_GRAB: f32 = 6.0;
 /// Diameter of the connect handle shown beside a hovered/selected item.
 const CONNECT_HANDLE: f32 = 18.0;
+/// Shortest loop section (seconds) the menu's handles can be squeezed to.
+const MIN_LOOP: f64 = 0.1;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -73,10 +75,15 @@ impl Item {
     }
 
     fn video(&self) -> Option<&VideoPlayer> {
-        match &self.content {
-            Content::Media { media, .. } => media.video(),
-            Content::Shape(_) => None,
-        }
+        media_video(&self.content)
+    }
+}
+
+/// The video player in `content`, if it's a video.
+fn media_video(content: &Content) -> Option<&VideoPlayer> {
+    match content {
+        Content::Media { media, .. } => media.video(),
+        Content::Shape(_) => None,
     }
 }
 
@@ -96,6 +103,10 @@ enum MenuAction {
     EditText,
     Color(Color32),
     Reverse,
+    /// Loop a video between two marks (seconds), or over the whole video with `None`.
+    Loop(Option<(f64, f64)>),
+    /// Show a video's frame at this time while a loop handle is dragged.
+    Scrub(f64),
     Remove,
 }
 
@@ -177,7 +188,7 @@ enum Place {
     At(Pos2),
     /// Restored from a board file, with an id reserved in saved z-order (loads finish in any
     /// order, so the id is what puts it back at the right depth).
-    Exact { id: u64, pos: Pos2, size: Vec2 },
+    Exact { id: u64, pos: Pos2, size: Vec2, loop_range: Option<(f64, f64)> },
 }
 
 struct Board {
@@ -212,6 +223,9 @@ struct Board {
     editing: Option<(u64, bool)>,
     /// Right-click options window: what it's for and where it opened (screen space).
     menu: Option<(Target, Pos2)>,
+    /// The right-click menu's loop handles (start, end seconds, as dragged) and the video item
+    /// they're for. Applied to the player when a handle is released.
+    loop_input: Option<(u64, (f64, f64))>,
     /// Item whose overlay (video controls or connect handle) had the pointer last frame. The
     /// overlay isn't part of the item, so the item itself isn't "hovered" then — this keeps the
     /// overlay (and the hover ring) from flickering.
@@ -269,6 +283,7 @@ impl Default for Board {
             connecting: None,
             editing: None,
             menu: None,
+            loop_input: None,
             controls_hover: None,
             toolbar_visible: false,
             toolbar_height: 46.0,
@@ -324,7 +339,10 @@ impl Board {
                     self.items.push(Item { id, content, pos: center - size / 2.0, size });
                     self.select(id);
                 }
-                Place::Exact { id, pos, size } => {
+                Place::Exact { id, pos, size, loop_range } => {
+                    if let Some(player) = media_video(&content) {
+                        player.set_loop(loop_range);
+                    }
                     // Below everything with a higher id: later restored items and anything added
                     // since opening.
                     let idx = self.items.iter().position(|i| i.id > id).unwrap_or(self.items.len());
@@ -420,6 +438,7 @@ impl Board {
             .items
             .iter()
             .map(|item| {
+                let loop_range = item.video().and_then(VideoPlayer::loop_range).map(|(a, b)| [a, b]);
                 let (path, shape) = match &item.content {
                     Content::Media { path, .. } => (Some(path.clone()), None),
                     Content::Shape(s) => {
@@ -427,7 +446,7 @@ impl Board {
                         (None, Some(shape))
                     }
                 };
-                save::ItemFile { path, shape, pos: item.pos.into(), size: item.size.into() }
+                save::ItemFile { path, shape, pos: item.pos.into(), size: item.size.into(), loop_range }
             })
             .collect();
         // Links refer to items by their index in the saved list (ids aren't kept across saves).
@@ -470,7 +489,8 @@ impl Board {
                 let shape = shapes::Shape { kind: s.kind, text: s.text, color: Color32::from_rgb(r, g, b) };
                 self.items.push(Item { id, content: Content::Shape(shape), pos, size });
             } else if let Some(path) = item.path {
-                self.spawn_load(ctx, path, Place::Exact { id, pos, size });
+                let loop_range = item.loop_range.map(|[a, b]| (a, b));
+                self.spawn_load(ctx, path, Place::Exact { id, pos, size, loop_range });
             }
         }
         for link in board.links {
@@ -1264,6 +1284,18 @@ impl Board {
                 }),
                 Target::Link(_) => None,
             };
+            // A video's loop range and length, likewise; `Some` only for video items.
+            let video = match target {
+                Target::Item(id) => self.items.iter().find(|i| i.id == id).and_then(Item::video).map(|p| (p.loop_range(), p.duration())),
+                Target::Link(_) => None,
+            };
+            if let (Target::Item(id), Some((range, _))) = (target, video)
+                && self.loop_input.as_ref().is_none_or(|(for_id, ..)| *for_id != id)
+            {
+                let total = video.and_then(|(_, d)| d).unwrap_or(0.0);
+                self.loop_input = Some((id, range.unwrap_or((0.0, total))));
+            }
+            let loop_input = &mut self.loop_input;
             let mut action = None;
             let area = egui::Area::new(egui::Id::unique("image-options"))
                 .order(egui::Order::Foreground)
@@ -1274,6 +1306,7 @@ impl Board {
                         let heading = match (target, shape_color) {
                             (Target::Link(_), _) => "ARROW",
                             (_, Some(_)) => "SHAPE",
+                            _ if video.is_some() => "VIDEO",
                             _ => "ITEM",
                         };
                         ui.label(RichText::new(heading).size(10.5).color(theme::TEXT_DIM));
@@ -1291,6 +1324,17 @@ impl Board {
                                     }
                                 }
                             });
+                            ui.separator();
+                        }
+                        if let Some((range, duration)) = video
+                            && let Some((_, marks)) = loop_input.as_mut()
+                        {
+                            let (picked, scrub) = loop_section(ui, marks, range, duration);
+                            if let Some(a) = picked {
+                                action = Some(MenuAction::Loop(a));
+                            } else if let Some(t) = scrub {
+                                action = Some(MenuAction::Scrub(t));
+                            }
                             ui.separator();
                         }
                         if matches!(target, Target::Link(_)) {
@@ -1332,6 +1376,21 @@ impl Board {
                         shape.color = color;
                     }
                 }
+                (Some(MenuAction::Loop(range)), Target::Item(id)) => {
+                    if let Some(player) = self.items.iter().find(|i| i.id == id).and_then(Item::video) {
+                        player.set_loop(range);
+                    }
+                    // Re-fill the handles from the applied range next frame.
+                    self.loop_input = None;
+                }
+                (Some(MenuAction::Scrub(t)), Target::Item(id)) => {
+                    if let Some(player) = self.items.iter().find(|i| i.id == id).and_then(Item::video) {
+                        // Drop the old section while scrubbing, or playback would bounce back into
+                        // it; the new one is set when the handle is released.
+                        player.set_loop(None);
+                        player.seek(t);
+                    }
+                }
                 (Some(MenuAction::Reverse), Target::Link(id)) => {
                     if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
                         std::mem::swap(&mut link.from, &mut link.to);
@@ -1339,6 +1398,9 @@ impl Board {
                 }
                 _ => {}
             }
+        } else {
+            // Reopening the menu starts from the applied range, not text left over from before.
+            self.loop_input = None;
         }
 
         let files_hovered = ui.input(|i| !i.raw.hovered_files.is_empty());
@@ -1669,6 +1731,15 @@ fn video_controls(ui: &egui::Ui, painter: &egui::Painter, rect: Rect, player: &V
             let head = Pos2::new(track.left() + track.width() * fraction, track.center().y);
             let track = if using { track.expand2(Vec2::new(0.0, 1.0)) } else { track };
             painter.rect_filled(track, track.height() / 2.0, Color32::from_white_alpha(55));
+            // The loop section, if any: a brighter band with tick marks at its ends.
+            if let Some((a, b)) = player.loop_range() {
+                let x = |t: f64| track.left() + track.width() * (t / total).clamp(0.0, 1.0) as f32;
+                let band = Rect::from_min_max(Pos2::new(x(a), track.min.y), Pos2::new(x(b), track.max.y));
+                painter.rect_filled(band, 0.0, Color32::from_white_alpha(70));
+                for edge in [band.left(), band.right()] {
+                    painter.line_segment([Pos2::new(edge, track.min.y - 4.0), Pos2::new(edge, track.max.y + 4.0)], Stroke::new(1.5, theme::TEXT));
+                }
+            }
             painter.rect_filled(Rect::from_min_max(track.min, Pos2::new(head.x, track.max.y)), track.height() / 2.0, theme::ACCENT);
             if using {
                 painter.circle(head, 6.0, theme::TEXT, Stroke::new(1.5, theme::ACCENT));
@@ -1697,6 +1768,85 @@ fn draw_play_pause(painter: &egui::Painter, center: Pos2, size: f32, play: bool,
             painter.rect_filled(Rect::from_center_size(center + Vec2::new(dx, 0.0), bar), 1.0, color);
         }
     }
+}
+
+/// The video menu's loop section: a line over the video's length with draggable start and end
+/// handles (pressing the line moves the nearest one there). `marks` holds the handles while they're
+/// dragged. Returns the range to apply on release (`Some(None)` = whole video) and, while
+/// dragging, the time to preview.
+fn loop_section(ui: &mut egui::Ui, marks: &mut (f64, f64), current: Option<(f64, f64)>, duration: Option<f64>) -> (Option<Option<(f64, f64)>>, Option<f64>) {
+    const RADIUS: f32 = 6.0;
+    ui.label(RichText::new("LOOP SECTION").size(10.5).color(theme::TEXT_DIM));
+    let Some(total) = duration.filter(|d| d.is_finite() && *d > MIN_LOOP) else {
+        ui.label(RichText::new("Unknown video length").size(11.0).color(theme::TEXT_DIM));
+        return (None, None);
+    };
+    let (mut picked, mut scrub) = (None, None);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(200.0), 24.0), Sense::click_and_drag());
+    let track = Rect::from_min_max(Pos2::new(rect.left() + RADIUS, rect.center().y - 2.0), Pos2::new(rect.right() - RADIUS, rect.center().y + 2.0));
+    let x_of = |t: f64| track.left() + track.width() * (t / total).clamp(0.0, 1.0) as f32;
+    let t_of = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * total;
+    let response = response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+
+    // Which handle the current press is moving (true = end), picked when the press starts.
+    let grab_id = response.id.with("grab");
+    let mut grabbed = None;
+    if response.is_pointer_button_down_on()
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let end = ui.data(|d| d.get_temp::<bool>(grab_id)).unwrap_or_else(|| {
+            let (da, db) = ((pointer.x - x_of(marks.0)).abs(), (pointer.x - x_of(marks.1)).abs());
+            // Overlapping handles: go by which side of them the pointer is on.
+            if (da - db).abs() < 0.5 { pointer.x > x_of(marks.1) } else { db < da }
+        });
+        ui.data_mut(|d| d.insert_temp(grab_id, end));
+        grabbed = Some(end);
+        let t = t_of(pointer.x);
+        let (old, new) = if end {
+            (marks.1, t.max(marks.0 + MIN_LOOP).min(total))
+        } else {
+            (marks.0, t.min(marks.1 - MIN_LOOP).max(0.0))
+        };
+        if new != old {
+            if end { marks.1 = new } else { marks.0 = new }
+            scrub = Some(new);
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<bool>(grab_id));
+    }
+    if response.drag_stopped() || response.clicked() {
+        let whole = marks.0 <= 0.0 && marks.1 >= total;
+        picked = Some(if whole { None } else { Some(*marks) });
+    }
+
+    let painter = ui.painter();
+    let (xa, xb) = (x_of(marks.0), x_of(marks.1));
+    painter.rect_filled(track, 2.0, Color32::from_white_alpha(40));
+    painter.rect_filled(Rect::from_min_max(Pos2::new(xa, track.min.y), Pos2::new(xb, track.max.y)), 2.0, theme::ACCENT);
+    let pointer = response.hover_pos();
+    for (x, end) in [(xa, false), (xb, true)] {
+        let near = grabbed == Some(end) || (grabbed.is_none() && pointer.is_some_and(|p| (p.x - x).abs() <= RADIUS + 2.0));
+        let r = if near { RADIUS + 1.5 } else { RADIUS };
+        painter.circle(Pos2::new(x, track.center().y), r, theme::TEXT, Stroke::new(1.5, theme::ACCENT));
+    }
+
+    ui.horizontal(|ui| {
+        let mono = |t: f64| RichText::new(format_mark(t)).monospace().size(11.5).color(theme::TEXT);
+        ui.label(mono(marks.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(mono(marks.1));
+        });
+    });
+    if ui.add_enabled(current.is_some(), egui::Button::new("Clear")).on_hover_text("Loop the whole video").clicked() {
+        picked = Some(None);
+    }
+    (picked, scrub)
+}
+
+/// A loop handle's time: like `format_time`, keeping tenths when there are any.
+fn format_mark(secs: f64) -> String {
+    let tenths = (secs * 10.0).round() as u64 % 10;
+    if tenths == 0 { format_time(secs.round()) } else { format!("{}.{tenths}", format_time(secs.floor())) }
 }
 
 /// `m:ss`, or `h:mm:ss` from an hour up.

@@ -1,5 +1,6 @@
 //! Loading and playing board media: still images, animated GIFs and (via ffmpeg) videos.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -18,12 +19,23 @@ const MAX_VIDEO_EDGE: u32 = 1280;
 /// browsers do — many GIFs declare 0–10 ms and expect to play at ~10 fps.
 const MIN_GIF_DELAY: f64 = 0.011;
 const DEFAULT_GIF_DELAY: f64 = 0.1;
-/// Frame rate every video is decoded and played at, whatever the source's rate: ffmpeg's `fps`
-/// filter duplicates frames of slower sources and drops frames of faster ones.
-const VIDEO_FPS: f64 = 60.0;
-/// If playback falls further behind than this (seconds), e.g. after a slow seek, the clock is
-/// re-anchored instead of rushing through frames to catch up.
-const MAX_VIDEO_LAG: f64 = 0.25;
+/// Highest frame rate videos are decoded at. Videos play at their own rate up to this; faster
+/// sources are thinned by ffmpeg's `fps` filter. Never forced *up* to it: duplicating frames of a
+/// 30 fps source doubles the decoding, piping and uploading for no visible gain, and on a busy
+/// machine ffmpeg then can't keep up with real time.
+const MAX_VIDEO_FPS: f64 = 60.0;
+/// Used when ffprobe reports no usable frame rate.
+const FALLBACK_VIDEO_FPS: f64 = 30.0;
+/// If playback falls further behind than this (seconds), e.g. after a slow seek or a system stall,
+/// the clock is re-anchored. Smaller lags are caught up by skipping frames, so a decoder that is
+/// briefly too slow drops frames instead of playing in slow motion.
+const MAX_VIDEO_LAG: f64 = 1.0;
+/// Frames each video decodes ahead of playback. Smooths out ffmpeg's uneven per-frame cost
+/// (keyframes, B-frames) at ~3.7 MB per 1280×720 frame.
+const VIDEO_QUEUE: usize = 4;
+/// Within this many seconds of the end of the video (or loop range), the ffmpeg for the next
+/// loop is started ahead of time, so its startup and seek are done by the time it's needed.
+const PRESPAWN_SECS: f64 = 2.0;
 
 /// Extensions decoded with the `image` crate (each needs its feature enabled in Cargo.toml).
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
@@ -89,12 +101,14 @@ impl Media {
     }
 
     /// Upload the newest video frame, if one arrived. Only called for visible items, so
-    /// off-screen videos don't cost texture uploads.
+    /// off-screen videos don't cost texture uploads. A partial update at (0, 0) writes into the
+    /// existing texture; a full `set` would make the renderer allocate a new GPU texture (and bind
+    /// group) for every frame.
     pub fn update(&mut self) {
         if let Self::Video { texture, player } = self
             && let Some(frame) = player.state().latest.take()
         {
-            texture.set(frame, TextureOptions::LINEAR);
+            texture.set_partial([0, 0], frame, TextureOptions::LINEAR);
         }
     }
 
@@ -117,14 +131,33 @@ impl Media {
     }
 }
 
-/// A looping, muted video that can be paused and seeked. A player thread reads frames from
-/// ffmpeg, paces them at `VIDEO_FPS` and keeps the most recent one in the shared
-/// state; seeking restarts ffmpeg at the new position. Dropping the player kills ffmpeg and
-/// ends that thread.
+/// A looping, muted video that can be paused and seeked. Two threads per video: a reader keeps
+/// up to `VIDEO_QUEUE` frames decoded ahead (so ffmpeg's uneven per-frame cost doesn't show as
+/// stutter) and a pacer publishes them at the video's frame rate. Seeking restarts ffmpeg at the
+/// new position; looping switches to an ffmpeg started ahead of time. Dropping the player kills
+/// ffmpeg and ends both threads.
 pub struct VideoPlayer {
     shared: Arc<(Mutex<PlayerState>, Condvar)>,
     /// Length in seconds, if ffprobe knows it.
     duration: Option<f64>,
+}
+
+/// How a queued frame relates to the one before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Cue {
+    /// The next frame in time.
+    Next,
+    /// First frame after looping back: timed as if it followed the previous frame.
+    Jump,
+    /// First frame after a seek: shown right away, even when paused.
+    Seek,
+}
+
+struct Frame {
+    image: ColorImage,
+    /// Video time in seconds.
+    time: f64,
+    cue: Cue,
 }
 
 struct PlayerState {
@@ -133,13 +166,20 @@ struct PlayerState {
     /// Video time (seconds) of the newest frame, or of a requested seek.
     position: f64,
     paused: bool,
-    /// Seek requested by the UI; the player thread takes it. Only the newest one matters, so
-    /// dragging along the timeline doesn't queue up ffmpeg restarts.
-    seek: Option<f64>,
+    /// Bumped by every seek. The reader restarts ffmpeg at `seek_to` when it notices; frames
+    /// decoded for an older generation are dropped. Only the newest seek matters, so dragging
+    /// along the timeline doesn't queue up ffmpeg restarts.
+    generation: u64,
+    seek_to: f64,
+    /// Decoded frames waiting for their time, at most `VIDEO_QUEUE`.
+    queue: VecDeque<Frame>,
+    /// `(start, end)` seconds to loop between instead of the whole video.
+    range: Option<(f64, f64)>,
     stop: bool,
-    /// The current ffmpeg process. Kept here (not in the player thread) so `Drop` can kill it
-    /// even while the thread is blocked reading its output.
-    child: Child,
+    /// The ffmpeg process being read, and one started ahead at the loop start. Kept here (not
+    /// in the reader thread) so `Drop` can kill them even while the reader is blocked reading.
+    child: Option<Child>,
+    spare: Option<Child>,
 }
 
 impl VideoPlayer {
@@ -168,10 +208,34 @@ impl VideoPlayer {
     pub fn seek(&self, secs: f64) {
         let secs = secs.clamp(0.0, self.duration.unwrap_or(f64::INFINITY));
         let mut state = self.state();
-        state.seek = Some(secs);
+        state.generation += 1;
+        state.seek_to = secs;
         state.position = secs;
+        state.queue.clear();
         drop(state);
         self.shared.1.notify_all();
+    }
+
+    /// The `(start, end)` section being looped, if any.
+    pub fn loop_range(&self) -> Option<(f64, f64)> {
+        self.state().range
+    }
+
+    /// Loop between `start` and `end` seconds instead of over the whole video (`None` clears it).
+    /// Jumps to `start` if playback is outside the new section.
+    pub fn set_loop(&self, range: Option<(f64, f64)>) {
+        let range = range.filter(|&(a, b)| a.is_finite() && b.is_finite() && a >= 0.0 && b > a);
+        let position = {
+            let mut state = self.state();
+            state.range = range;
+            state.position
+        };
+        self.shared.1.notify_all();
+        if let Some((a, b)) = range
+            && !(a..b).contains(&position)
+        {
+            self.seek(a);
+        }
     }
 }
 
@@ -179,8 +243,10 @@ impl Drop for VideoPlayer {
     fn drop(&mut self) {
         let mut state = self.state();
         state.stop = true;
-        let _ = state.child.kill();
-        let _ = state.child.wait();
+        for mut child in [state.child.take(), state.spare.take()].into_iter().flatten() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         drop(state);
         self.shared.1.notify_all();
     }
@@ -254,13 +320,15 @@ struct VideoInfo {
     width: u32,
     height: u32,
     duration: Option<f64>,
+    /// Frames per second to decode at: the source's rate, capped at `MAX_VIDEO_FPS`.
+    fps: f64,
 }
 
 /// Size and duration of the first video stream.
 fn probe(path: &Path) -> Result<VideoInfo, String> {
     let out = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-        .arg("stream=width,height,sample_aspect_ratio:stream_side_data=rotation:format=duration")
+        .arg("stream=width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate:stream_side_data=rotation:format=duration")
         .args(["-of", "default=nw=1", "-i"])
         .arg(path)
         .output()
@@ -287,19 +355,28 @@ fn probe(path: &Path) -> Result<VideoInfo, String> {
     let quarter_turn = field("rotation").is_some_and(|r| (r.abs().round() as i64 / 90) % 2 == 1);
     let (width, height) = if quarter_turn { (h as u32, w as u32) } else { (w as u32, h as u32) };
     let duration = field("duration").filter(|d| d.is_finite() && *d > 0.0);
-    Ok(VideoInfo { width, height, duration })
+    // Rates are fractions like "30000/1001"; unknown ones are "0/0".
+    let rate = |key: &str| {
+        let (n, d) = raw(key)?.split_once('/')?;
+        Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?).filter(|r| r.is_finite() && *r > 0.0)
+    };
+    let fps = rate("avg_frame_rate").or_else(|| rate("r_frame_rate")).unwrap_or(FALLBACK_VIDEO_FPS).min(MAX_VIDEO_FPS);
+    Ok(VideoInfo { width, height, duration, fps })
 }
 
 /// How to (re)start ffmpeg for one video.
 struct Decoder {
     path: std::path::PathBuf,
     size: [usize; 2],
+    fps: f64,
+    duration: Option<f64>,
 }
 
 impl Decoder {
     /// Spawn ffmpeg streaming raw RGBA frames from `start` seconds to the end. No `-re`: the
     /// player thread does the pacing, which is what lets it pause (ffmpeg just blocks on the
-    /// full pipe). The `fps` filter makes the output constant-rate, so frame N is at N / VIDEO_FPS.
+    /// full pipe). The `fps` filter makes the output constant-rate, so frame N is at N / fps. It runs
+    /// after `scale` so frames it duplicates (variable-rate sources) aren't scaled twice.
     fn spawn(&self, start: f64) -> Result<(Child, ChildStdout), String> {
         let [w, h] = self.size;
         let mut cmd = Command::new("ffmpeg");
@@ -310,7 +387,7 @@ impl Decoder {
         let mut child = cmd
             .arg("-i")
             .arg(&self.path)
-            .args(["-an", "-sn", "-dn", "-vf", &format!("fps={VIDEO_FPS},scale={w}:{h}")])
+            .args(["-an", "-sn", "-dn", "-vf", &format!("scale={w}:{h},fps={}", self.fps)])
             .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -332,7 +409,12 @@ fn open_video(path: &Path, ctx: &egui::Context) -> Result<Loaded, String> {
     let scale = (MAX_VIDEO_EDGE as f32 / info.width.max(info.height) as f32).min(1.0);
     // Even dimensions keep ffmpeg's scaler happy with chroma-subsampled sources.
     let even = |v: u32| ((v as f32 * scale) as u32 / 2 * 2).max(2) as usize;
-    let decoder = Decoder { path: path.to_path_buf(), size: [even(info.width), even(info.height)] };
+    let decoder = Decoder {
+        path: path.to_path_buf(),
+        size: [even(info.width), even(info.height)],
+        fps: info.fps,
+        duration: info.duration,
+    };
 
     // Read the first frame here so a broken file fails the load instead of showing nothing.
     let (mut child, mut stdout) = decoder.spawn(0.0)?;
@@ -344,111 +426,252 @@ fn open_video(path: &Path, ctx: &egui::Context) -> Result<Loaded, String> {
     }
     let first = decoder.frame(&buf);
 
-    let state = PlayerState { latest: None, position: 0.0, paused: false, seek: None, stop: false, child };
+    let state = PlayerState {
+        latest: None,
+        position: 0.0,
+        paused: false,
+        generation: 0,
+        seek_to: 0.0,
+        queue: VecDeque::with_capacity(VIDEO_QUEUE),
+        range: None,
+        stop: false,
+        child: Some(child),
+        spare: None,
+    };
     let shared = Arc::new((Mutex::new(state), Condvar::new()));
-    let thread_shared = Arc::clone(&shared);
+    let fps = decoder.fps;
+    let reader_shared = Arc::clone(&shared);
+    let segment = Segment { stdout, start: 0.0, read: 1 };
+    std::thread::spawn(move || read_frames(&reader_shared, &decoder, segment, buf));
+    let pacer_shared = Arc::clone(&shared);
     let ctx = ctx.clone();
-    std::thread::spawn(move || play(&thread_shared, &decoder, stdout, buf, &ctx));
+    std::thread::spawn(move || pace(&pacer_shared, fps, &ctx));
     Ok(Loaded::Video { first, player: VideoPlayer { shared, duration: info.duration } })
 }
 
-/// Player thread: publishes frames at `VIDEO_FPS`, handles pause/seek, and loops at
-/// the end. Frame 0 has already been read and shown by `open_video`.
-fn play(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, mut stdout: ChildStdout, mut buf: Vec<u8>, ctx: &egui::Context) {
-    let (lock, wake) = shared;
-    let frame_secs = 1.0 / VIDEO_FPS;
-    // Video time of the current ffmpeg process's first frame, and frames read from it so far.
-    let mut start = 0.0;
-    let mut read: u64 = 1;
-    // Wall-clock instant at which video time `anchor.1` was (or is due to be) on screen.
-    let mut anchor = (Instant::now(), 0.0);
+/// One ffmpeg run being read: it started at video time `start` and `read` frames came out so far.
+struct Segment {
+    stdout: ChildStdout,
+    start: f64,
+    read: u64,
+}
 
-    // Replace ffmpeg with one starting at `at`. `None` when stopping or ffmpeg won't start.
-    let restart = |at: f64| -> Option<ChildStdout> {
+/// Reader thread: decodes frames into the queue, handling seeks and loops. Near the end of the
+/// video or loop range it starts the next ffmpeg (at the loop start) ahead of time, so looping
+/// doesn't stall on ffmpeg's startup and seek.
+fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, mut segment: Segment, mut buf: Vec<u8>) {
+    let (lock, wake) = shared;
+    let frame_secs = 1.0 / decoder.fps;
+    let mut generation = 0;
+    // Output of the ffmpeg in `PlayerState::spare`, and the time it starts at.
+    let mut spare: Option<(ChildStdout, f64)> = None;
+    let mut cue = Cue::Next;
+
+    let kill = |child: Option<Child>| {
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    };
+    // Make `child` the process being read. `None` when stopping.
+    let install = |child: Child| -> Option<()> {
         let mut state = lock.lock().unwrap();
         if state.stop {
+            kill(Some(child));
             return None;
         }
-        let _ = state.child.kill();
-        let _ = state.child.wait();
-        let (child, stdout) = decoder.spawn(at).ok()?;
-        state.child = child;
-        Some(stdout)
+        kill(state.child.replace(child));
+        Some(())
     };
-    let publish = |frame: ColorImage, position: f64| {
-        let mut state = lock.lock().unwrap();
-        state.latest = Some(frame);
-        // Don't overwrite the target of a seek that hasn't been handled yet.
-        if state.seek.is_none() {
-            state.position = position;
-        }
-        drop(state);
-        ctx.request_repaint();
+    let start = |at: f64| -> Option<Segment> {
+        let (child, stdout) = decoder.spawn(at).ok()?;
+        install(child)?;
+        Some(Segment { stdout, start: at, read: 0 })
     };
 
     loop {
-        let due = start + read as f64 * frame_secs;
-        // Wait until the next frame is due, handling stop / seek / pause meanwhile.
-        let mut seek = None;
-        {
-            let mut state = lock.lock().unwrap();
-            let mut was_paused = false;
-            loop {
-                if state.stop {
-                    return;
-                }
-                if let Some(at) = state.seek.take() {
-                    seek = Some(at);
-                    break;
-                }
-                if state.paused {
-                    was_paused = true;
-                    state = wake.wait(state).unwrap();
-                    continue;
-                }
-                let now = Instant::now();
-                if was_paused {
-                    anchor = (now, due);
-                    was_paused = false;
-                }
-                let deadline = anchor.0 + Duration::from_secs_f64((due - anchor.1).max(0.0));
-                if now >= deadline {
-                    if (now - deadline).as_secs_f64() > MAX_VIDEO_LAG {
-                        anchor = (now, due);
-                    }
-                    break;
-                }
-                state = wake.wait_timeout(state, deadline - now).unwrap().0;
+        let (range, seek) = {
+            let state = lock.lock().unwrap();
+            if state.stop {
+                return;
             }
-        }
-
+            let seek = (state.generation != generation).then_some(state.seek_to);
+            generation = state.generation;
+            (state.range, seek)
+        };
         if let Some(at) = seek {
-            let Some(new) = restart(at) else { return };
-            stdout = new;
-            // Show the frame at the seek target right away, even when paused.
-            if stdout.read_exact(&mut buf).is_ok() {
-                publish(decoder.frame(&buf), at);
-                (start, read, anchor) = (at, 1, (Instant::now(), at));
-            } else {
-                // Seeked past the last frame: start over.
-                let Some(new) = restart(0.0) else { return };
-                stdout = new;
-                (start, read, anchor) = (0.0, 0, (Instant::now(), 0.0));
-            }
+            let Some(new) = start(at) else { return };
+            segment = new;
+            cue = Cue::Seek;
             continue;
         }
 
-        if stdout.read_exact(&mut buf).is_ok() {
-            publish(decoder.frame(&buf), due);
-            read += 1;
-        } else if read == 0 {
-            // A fresh ffmpeg produced nothing; give up rather than respawn it in a tight loop.
+        let loop_start = range.map_or(0.0, |(a, _)| a);
+        // Drop a spare started for a loop range that has since changed.
+        if spare.as_ref().is_some_and(|&(_, at)| at != loop_start) {
+            spare = None;
+            kill(lock.lock().unwrap().spare.take());
+        }
+        let time = segment.start + segment.read as f64 * frame_secs;
+        let at_end = range.is_some_and(|(_, b)| time >= b);
+        let ok = !at_end && segment.stdout.read_exact(&mut buf).is_ok();
+        if !ok {
+            if !at_end && segment.read == 0 {
+                // A fresh ffmpeg produced nothing: seeked (or the loop starts) past the last
+                // frame. Start over, or give up rather than respawn it in a tight loop.
+                if segment.start == 0.0 {
+                    return;
+                }
+                let Some(new) = start(0.0) else { return };
+                segment = new;
+                continue;
+            }
+            // End of the loop range or the video (or ffmpeg killed by `Drop`, which `install`
+            // notices): continue from the loop start, with the spare if it's ready.
+            let next = match spare.take() {
+                Some((stdout, at)) => {
+                    let child = lock.lock().unwrap().spare.take();
+                    let Some(child) = child else { return };
+                    install(child).map(|()| Segment { stdout, start: at, read: 0 })
+                }
+                None => start(loop_start),
+            };
+            let Some(next) = next else { return };
+            segment = next;
+            if cue != Cue::Seek {
+                cue = Cue::Jump;
+            }
+            continue;
+        }
+        segment.read += 1;
+        let image = decoder.frame(&buf);
+
+        let end = range.map(|(_, b)| b).or(decoder.duration);
+        if spare.is_none()
+            && end.is_some_and(|end| end - time < PRESPAWN_SECS)
+            && let Ok((child, stdout)) = decoder.spawn(loop_start)
+        {
+            let mut state = lock.lock().unwrap();
+            kill(state.spare.replace(child));
+            spare = Some((stdout, loop_start));
+        }
+
+        let mut state = lock.lock().unwrap();
+        loop {
+            if state.stop {
+                return;
+            }
+            if state.generation != generation {
+                break; // seeked meanwhile: this frame is stale
+            }
+            if state.queue.len() < VIDEO_QUEUE {
+                state.queue.push_back(Frame { image, time, cue });
+                cue = Cue::Next;
+                wake.notify_all();
+                break;
+            }
+            state = wake.wait(state).unwrap();
+        }
+    }
+}
+
+/// Pacer thread: publishes queued frames when they're due, against a wall-clock anchor.
+fn pace(shared: &(Mutex<PlayerState>, Condvar), fps: f64, ctx: &egui::Context) {
+    let (lock, wake) = shared;
+    let frame_secs = 1.0 / fps;
+    // Wall-clock instant at which video time `anchor.1` was (or is due to be) on screen. Frame 0
+    // has already been shown by `open_video`.
+    let mut anchor = (Instant::now(), 0.0);
+    let mut last_time = 0.0;
+    // When a frame was last published; catching up never skips frames for longer than
+    // `MAX_SKIP_SECS`, so a decoder slower than real time still shows a moving picture.
+    let mut published = Instant::now();
+    const MAX_SKIP_SECS: f64 = 0.1;
+    let mut was_paused = false;
+    let due = |anchor: (Instant, f64), time: f64| anchor.0 + Duration::from_secs_f64((time - anchor.1).max(0.0));
+
+    let mut state = lock.lock().unwrap();
+    loop {
+        if state.stop {
             return;
-        } else {
-            // End of the video (or ffmpeg killed by `Drop`, which `restart` notices): loop.
-            let Some(new) = restart(0.0) else { return };
-            stdout = new;
-            (start, read, anchor) = (0.0, 0, (Instant::now(), 0.0));
+        }
+        let Some(&Frame { time, cue, .. }) = state.queue.front() else {
+            state = wake.wait(state).unwrap();
+            continue;
+        };
+        let now = Instant::now();
+        if cue == Cue::Seek {
+            anchor = (now, time);
+        } else if state.paused {
+            was_paused = true;
+            state = wake.wait(state).unwrap();
+            continue;
+        } else if cue == Cue::Jump {
+            // Looped back: due one frame after the previous one.
+            anchor = (due(anchor, last_time + frame_secs), time);
+            state.queue[0].cue = Cue::Next;
+        } else if was_paused {
+            anchor = (now, time);
+            was_paused = false;
+        }
+        let deadline = due(anchor, time);
+        if now < deadline {
+            state = wake.wait_timeout(state, deadline - now).unwrap().0;
+            continue;
+        }
+        if (now - deadline).as_secs_f64() > MAX_VIDEO_LAG {
+            anchor = (now, time);
+        }
+        // Behind schedule: skip this frame if the next one is due already. Skipped frames save
+        // the texture upload.
+        let skip = state.queue.get(1).is_some_and(|next| next.cue == Cue::Next && due(anchor, next.time) <= now)
+            && (now - published).as_secs_f64() < MAX_SKIP_SECS;
+        let frame = state.queue.pop_front().expect("front exists");
+        wake.notify_all(); // room for the reader
+        last_time = frame.time;
+        if skip {
+            continue;
+        }
+        state.latest = Some(frame.image);
+        state.position = frame.time;
+        published = now;
+        drop(state);
+        ctx.request_repaint();
+        state = lock.lock().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod timing_probe {
+    #[test]
+    fn gaps() {
+        let ctx = eframe::egui::Context::default();
+        let path = std::path::Path::new(concat!(env!("HOME"), "/Videos/for testing/Tom_Jerry_Concert_Madness_Classic_Cartoon_WB_Kids.mp4"));
+        let super::Loaded::Video { player, .. } = super::decode(path, &ctx).unwrap() else { panic!() };
+        for (label, range) in [("plain", None), ("loop 30.0-31.5", Some((30.0, 31.5)))] {
+            player.set_loop(range);
+            if range.is_none() { player.seek(100.0); }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let mut last = std::time::Instant::now();
+            let mut gaps = vec![];
+            let mut wraps = 0;
+            let mut prev_pos = player.position();
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs_f64() < 12.0 {
+                if player.state().latest.take().is_some() {
+                    let now = std::time::Instant::now();
+                    gaps.push((now - last).as_secs_f64() * 1000.0);
+                    last = now;
+                    let pos = player.position();
+                    if pos < prev_pos { wraps += 1; }
+                    if gaps.last().is_some_and(|g| *g > 50.0) { println!("  gap {:.1}ms at pos {pos:.3} (prev {prev_pos:.3})", gaps.last().unwrap()); }
+                    prev_pos = pos;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+            gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = gaps.len();
+            println!("{label}: {n} frames in 6s, wraps {wraps}, median {:.1}ms p99 {:.1}ms max {:.1}ms", gaps[n / 2], gaps[n * 99 / 100], gaps[n - 1]);
         }
     }
 }

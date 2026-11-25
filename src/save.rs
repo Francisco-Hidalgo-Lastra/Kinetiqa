@@ -39,6 +39,9 @@ pub struct ItemFile {
     /// Top-left corner, board coordinates.
     pub pos: [f32; 2],
     pub size: [f32; 2],
+    /// Videos: `[start, end]` seconds of a loop section, if one is set.
+    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
+    pub loop_range: Option<[f64; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]
