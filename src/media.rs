@@ -36,6 +36,9 @@ const VIDEO_QUEUE: usize = 4;
 /// Within this many seconds of the end of the video (or loop range), the ffmpeg for the next
 /// loop is started ahead of time, so its startup and seek are done by the time it's needed.
 const PRESPAWN_SECS: f64 = 2.0;
+/// Loop ranges whose frames fit in this many bytes are decoded once and then replayed from
+/// memory, so looping a short section costs no decoding at all (~70 frames at 1280×720).
+const LOOP_CACHE_BYTES: usize = 256 << 20;
 
 /// Extensions decoded with the `image` crate (each needs its feature enabled in Cargo.toml).
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
@@ -154,7 +157,7 @@ enum Cue {
 }
 
 struct Frame {
-    image: ColorImage,
+    image: Arc<ColorImage>,
     /// Video time in seconds.
     time: f64,
     cue: Cue,
@@ -162,7 +165,7 @@ struct Frame {
 
 struct PlayerState {
     /// Newest frame not yet uploaded to the texture.
-    latest: Option<ColorImage>,
+    latest: Option<Arc<ColorImage>>,
     /// Video time (seconds) of the newest frame, or of a requested seek.
     position: f64,
     paused: bool,
@@ -456,15 +459,30 @@ struct Segment {
     read: u64,
 }
 
+/// Decoded frames of a loop range, kept so later passes replay them instead of decoding again.
+#[derive(Default)]
+struct LoopCache {
+    range: Option<(f64, f64)>,
+    frames: Vec<Arc<ColorImage>>,
+    /// Holds the whole range: frames are replayed from here, and ffmpeg isn't running.
+    replaying: bool,
+}
+
 /// Reader thread: decodes frames into the queue, handling seeks and loops. Near the end of the
 /// video or loop range it starts the next ffmpeg (at the loop start) ahead of time, so looping
-/// doesn't stall on ffmpeg's startup and seek.
-fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, mut segment: Segment, mut buf: Vec<u8>) {
+/// doesn't stall on ffmpeg's startup and seek. A loop range that fits in `LOOP_CACHE_BYTES` is
+/// recorded during one full pass and replayed from memory afterwards.
+fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, segment: Segment, mut buf: Vec<u8>) {
     let (lock, wake) = shared;
     let frame_secs = 1.0 / decoder.fps;
+    let frame_bytes = decoder.size[0] * decoder.size[1] * 4;
+    let mut segment = Some(segment);
     let mut generation = 0;
     // Output of the ffmpeg in `PlayerState::spare`, and the time it starts at.
     let mut spare: Option<(ChildStdout, f64)> = None;
+    let mut cache = LoopCache::default();
+    // Index of the next frame to replay from `cache`.
+    let mut replay = 0;
     let mut cue = Cue::Next;
 
     let kill = |child: Option<Child>| {
@@ -473,19 +491,19 @@ fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, mut se
             let _ = child.wait();
         }
     };
-    // Make `child` the process being read. `None` when stopping.
-    let install = |child: Child| -> Option<()> {
+    // Make `child` the process being read (`None`: no process). `None` when stopping.
+    let install = |child: Option<Child>| -> Option<()> {
         let mut state = lock.lock().unwrap();
         if state.stop {
-            kill(Some(child));
+            kill(child);
             return None;
         }
-        kill(state.child.replace(child));
+        kill(std::mem::replace(&mut state.child, child));
         Some(())
     };
     let start = |at: f64| -> Option<Segment> {
         let (child, stdout) = decoder.spawn(at).ok()?;
-        install(child)?;
+        install(Some(child))?;
         Some(Segment { stdout, start: at, read: 0 })
     };
 
@@ -499,55 +517,100 @@ fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, mut se
             generation = state.generation;
             (state.range, seek)
         };
+        if cache.range != range {
+            let fits = range.is_some_and(|(a, b)| (b - a) / frame_secs * frame_bytes as f64 <= LOOP_CACHE_BYTES as f64);
+            // Replaying means no ffmpeg is running: restart one where the replay was.
+            let resume = cache.range.filter(|_| cache.replaying).map(|(a, _)| a + replay as f64 * frame_secs);
+            cache = LoopCache { range: range.filter(|_| fits), ..LoopCache::default() };
+            if let Some(at) = resume
+                && seek.is_none()
+            {
+                let Some(new) = start(at) else { return };
+                segment = Some(new);
+            }
+        }
         if let Some(at) = seek {
+            cache.replaying = false;
             let Some(new) = start(at) else { return };
-            segment = new;
+            segment = Some(new);
             cue = Cue::Seek;
             continue;
         }
-
         let loop_start = range.map_or(0.0, |(a, _)| a);
-        // Drop a spare started for a loop range that has since changed.
-        if spare.as_ref().is_some_and(|&(_, at)| at != loop_start) {
+        // Drop a spare started for a loop range that has since changed, or no longer needed.
+        if spare.as_ref().is_some_and(|&(_, at)| at != loop_start || cache.replaying) {
             spare = None;
             kill(lock.lock().unwrap().spare.take());
         }
-        let time = segment.start + segment.read as f64 * frame_secs;
-        let at_end = range.is_some_and(|(_, b)| time >= b);
-        let ok = !at_end && segment.stdout.read_exact(&mut buf).is_ok();
-        if !ok {
-            if !at_end && segment.read == 0 {
+
+        let (image, time) = if cache.replaying {
+            let (a, _) = cache.range.expect("replaying a range");
+            if replay >= cache.frames.len() {
+                replay = 0;
+                if cue != Cue::Seek {
+                    cue = Cue::Jump;
+                }
+            }
+            replay += 1;
+            (Arc::clone(&cache.frames[replay - 1]), a + (replay - 1) as f64 * frame_secs)
+        } else {
+            let Some(seg) = segment.as_mut() else { return };
+            let time = seg.start + seg.read as f64 * frame_secs;
+            let at_end = range.is_some_and(|(_, b)| time >= b);
+            if !at_end && seg.stdout.read_exact(&mut buf).is_ok() {
+                seg.read += 1;
+                // Recording the range: this run started at its start and nothing was missed.
+                if let Some((a, _)) = cache.range
+                    && seg.start == a
+                    && cache.frames.len() as u64 + 1 == seg.read
+                {
+                    cache.frames.push(Arc::new(decoder.frame(&buf)));
+                    (Arc::clone(cache.frames.last().unwrap()), time)
+                } else {
+                    (Arc::new(decoder.frame(&buf)), time)
+                }
+            } else if !at_end && seg.read == 0 {
                 // A fresh ffmpeg produced nothing: seeked (or the loop starts) past the last
                 // frame. Start over, or give up rather than respawn it in a tight loop.
-                if segment.start == 0.0 {
+                if seg.start == 0.0 {
                     return;
                 }
                 let Some(new) = start(0.0) else { return };
-                segment = new;
+                segment = Some(new);
+                continue;
+            } else {
+                // End of the loop range or the video (or ffmpeg killed by `Drop`, which `install`
+                // notices). If the whole range was recorded, replay it; otherwise continue
+                // from the loop start, with the spare if it's ready.
+                if cue != Cue::Seek {
+                    cue = Cue::Jump;
+                }
+                let recorded = cache.range.is_some_and(|(a, _)| seg.start == a && cache.frames.len() as u64 == seg.read);
+                if recorded && !cache.frames.is_empty() {
+                    cache.replaying = true;
+                    replay = 0;
+                    segment = None;
+                    if install(None).is_none() {
+                        return;
+                    }
+                    continue;
+                }
+                cache.frames.clear();
+                let next = match spare.take() {
+                    Some((stdout, at)) => {
+                        let child = lock.lock().unwrap().spare.take();
+                        install(child).map(|()| Segment { stdout, start: at, read: 0 })
+                    }
+                    None => start(loop_start),
+                };
+                let Some(next) = next else { return };
+                segment = Some(next);
                 continue;
             }
-            // End of the loop range or the video (or ffmpeg killed by `Drop`, which `install`
-            // notices): continue from the loop start, with the spare if it's ready.
-            let next = match spare.take() {
-                Some((stdout, at)) => {
-                    let child = lock.lock().unwrap().spare.take();
-                    let Some(child) = child else { return };
-                    install(child).map(|()| Segment { stdout, start: at, read: 0 })
-                }
-                None => start(loop_start),
-            };
-            let Some(next) = next else { return };
-            segment = next;
-            if cue != Cue::Seek {
-                cue = Cue::Jump;
-            }
-            continue;
-        }
-        segment.read += 1;
-        let image = decoder.frame(&buf);
-
+        };
         let end = range.map(|(_, b)| b).or(decoder.duration);
-        if spare.is_none()
+        if !cache.replaying
+            && spare.is_none()
             && end.is_some_and(|end| end - time < PRESPAWN_SECS)
             && let Ok((child, stdout)) = decoder.spawn(loop_start)
         {
@@ -638,40 +701,5 @@ fn pace(shared: &(Mutex<PlayerState>, Condvar), fps: f64, ctx: &egui::Context) {
         drop(state);
         ctx.request_repaint();
         state = lock.lock().unwrap();
-    }
-}
-
-#[cfg(test)]
-mod timing_probe {
-    #[test]
-    fn gaps() {
-        let ctx = eframe::egui::Context::default();
-        let path = std::path::Path::new(concat!(env!("HOME"), "/Videos/for testing/Tom_Jerry_Concert_Madness_Classic_Cartoon_WB_Kids.mp4"));
-        let super::Loaded::Video { player, .. } = super::decode(path, &ctx).unwrap() else { panic!() };
-        for (label, range) in [("plain", None), ("loop 30.0-31.5", Some((30.0, 31.5)))] {
-            player.set_loop(range);
-            if range.is_none() { player.seek(100.0); }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let mut last = std::time::Instant::now();
-            let mut gaps = vec![];
-            let mut wraps = 0;
-            let mut prev_pos = player.position();
-            let t0 = std::time::Instant::now();
-            while t0.elapsed().as_secs_f64() < 12.0 {
-                if player.state().latest.take().is_some() {
-                    let now = std::time::Instant::now();
-                    gaps.push((now - last).as_secs_f64() * 1000.0);
-                    last = now;
-                    let pos = player.position();
-                    if pos < prev_pos { wraps += 1; }
-                    if gaps.last().is_some_and(|g| *g > 50.0) { println!("  gap {:.1}ms at pos {pos:.3} (prev {prev_pos:.3})", gaps.last().unwrap()); }
-                    prev_pos = pos;
-                }
-                std::thread::sleep(std::time::Duration::from_micros(500));
-            }
-            gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let n = gaps.len();
-            println!("{label}: {n} frames in 6s, wraps {wraps}, median {:.1}ms p99 {:.1}ms max {:.1}ms", gaps[n / 2], gaps[n * 99 / 100], gaps[n - 1]);
-        }
     }
 }
