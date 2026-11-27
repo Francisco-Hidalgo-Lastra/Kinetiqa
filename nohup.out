@@ -1,3 +1,24 @@
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.15s
      Running `target/debug/kinetiqa`
    Compiling kinetiqa v0.1.0 (/home/fran/Projects/Kinetiqa)
+    Finished `release` profile [optimized] target(s) in 0.31s
+     Running `target/release/kinetiqa`
+    Finished `release` profile [optimized] target(s) in 0.18s
+     Running `target/release/kinetiqa`
+    Finished `release` profile [optimized] target(s) in 0.18s
+     Running `target/release/kinetiqa`
+    Finished `release` profile [optimized] target(s) in 0.19s
+     Running `target/release/kinetiqa`
+    Finished `release` profile [optimized] target(s) in 0.20s
+     Running `target/release/kinetiqa`
+    Finished `release` profile [optimized] target(s) in 0.17s
+     Running `target/release/kinetiqa`
+    Finished `release` profile [optimized] target(s) in 0.17s
+     Running `target/release/kinetiqa`
+    Finished `release` profile [optimized] target(s) in 0.17s
+     Running `target/release/kinetiqa`
+    Finished `release` profile [optimized] target(s) in 0.17s
+     Running `target/release/kinetiqa`
+    Finished `release` profile [optimized] target(s) in 0.15s
+     Running `target/release/kinetiqa`
+Compressing videos with NVENC (GPU)

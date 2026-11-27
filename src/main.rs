@@ -1,11 +1,14 @@
 //! Kinetiqa — a minimal moodboard: drop images, GIFs and videos on a board, add flowchart shapes
 //! and arrows, move them around, remove them.
 
+mod clip;
 mod media;
 mod save;
+mod proxy;
 mod settings;
 mod shapes;
 mod theme;
+mod yuv;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,7 +50,13 @@ fn main() -> eframe::Result {
     };
     eframe::run_native("Kinetiqa", options, Box::new(|cc| {
         theme::apply(&cc.egui_ctx);
-        Ok(Box::new(Board::default()))
+        if let Some(render_state) = &cc.wgpu_render_state {
+            yuv::init(render_state);
+        }
+        proxy::remove_leftovers();
+        let board = Board::default();
+        proxy::set_ffmpeg(board.settings.compress_ffmpeg.clone());
+        Ok(Box::new(board))
     }))
 }
 
@@ -107,6 +116,8 @@ enum MenuAction {
     Loop(Option<(f64, f64)>),
     /// Show a video's frame at this time while a loop handle is dragged.
     Scrub(f64),
+    /// Save the video's loop section as a new video file.
+    SaveLoop,
     Remove,
 }
 
@@ -250,7 +261,8 @@ enum Dialog {
     SaveAs { name: String, focus: bool },
     /// Picking one of the boards in the boards folder (listed when the dialog opened).
     Open(Vec<save::Entry>),
-    Settings,
+    /// `cache_bytes`: size of the compressed video copies, measured when the dialog opened.
+    Settings { cache_bytes: u64 },
 }
 
 /// What a dialog asked for; run after the dialog's UI so it can borrow `self` freely.
@@ -260,6 +272,8 @@ enum DialogAction {
     PickFolder,
     ResetFolder,
     SetAlwaysShowToolbar(bool),
+    SetVideoMaxEdge(u32),
+    ClearCache,
 }
 
 impl Default for Board {
@@ -309,8 +323,11 @@ impl Board {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let generation = self.generation;
+        let video = media::VideoOptions {
+            max_edge: self.settings.video_max_edge,
+        };
         std::thread::spawn(move || {
-            let result = media::decode(&path, &ctx);
+            let result = media::decode(&path, &ctx, video);
             let _ = tx.send(Decoded { path, result, place, generation });
             ctx.request_repaint();
         });
@@ -508,6 +525,10 @@ impl Board {
 
     fn set_boards_dir(&mut self, dir: PathBuf) {
         self.settings.boards_dir = dir;
+        self.save_settings();
+    }
+
+    fn save_settings(&mut self) {
         if let Err(e) = self.settings.save() {
             self.errors.push(format!("Couldn't save settings: {e}"));
         }
@@ -516,6 +537,31 @@ impl Board {
     /// Items still loading aren't in `items` yet, so saving then would leave them out.
     fn can_save(&self) -> bool {
         self.pending == 0
+    }
+
+    /// Ask where to save item `id`'s loop section, then save it in the background, cut from the
+    /// original video.
+    fn save_loop(&mut self, id: u64) {
+        let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
+        let Content::Media { path, .. } = &item.content else { return };
+        let Some((start, end)) = item.video().and_then(VideoPlayer::loop_range) else { return };
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        // `:` isn't allowed in Windows file names, so the times use `m.ss` instead of `m:ss`.
+        let mark = |t: f64| format_mark(t).replace(':', ".");
+        let name = format!("{stem} loop {}-{}.mp4", mark(start), mark(end));
+        let mut dialog = rfd::FileDialog::new().set_file_name(name).add_filter("MP4 video", &["mp4"]);
+        if let Some(dir) = path.parent().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut dst) = dialog.save_file() else { return };
+        if dst.extension().is_none() {
+            dst.set_extension("mp4");
+        }
+        if dst == *path {
+            self.errors.push("Couldn't save the loop: that's the original video".into());
+            return;
+        }
+        clip::save(path.clone(), dst, start, end);
     }
 
     fn remove(&mut self, id: u64) {
@@ -688,7 +734,7 @@ impl Board {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(RichText::new("⚙").size(15.0)).on_hover_text("Settings").clicked() {
-                    self.dialog = Some(Dialog::Settings);
+                    self.dialog = Some(Dialog::Settings { cache_bytes: proxy::cache_size() });
                 }
                 ui.separator();
                 let count = self.items.len();
@@ -731,6 +777,7 @@ impl Board {
         let dir = self.settings.boards_dir.clone();
         let current = self.name.clone();
         let mut always_show_toolbar = self.settings.always_show_toolbar;
+        let mut video_max_edge = self.settings.video_max_edge;
         let mut action = None;
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("dialog"))
@@ -805,7 +852,7 @@ impl Board {
                             }
                         });
                     }
-                    Dialog::Settings => {
+                    Dialog::Settings { cache_bytes } => {
                         ui.label(RichText::new("Settings").size(17.0).strong().color(theme::TEXT));
                         ui.add_space(12.0);
                         ui.label(RichText::new("Boards folder").strong().color(theme::TEXT));
@@ -839,6 +886,32 @@ impl Board {
                             action = Some(DialogAction::SetAlwaysShowToolbar(always_show_toolbar));
                         }
                         ui.add_space(14.0);
+                        ui.label(RichText::new("Videos").strong().color(theme::TEXT));
+                        ui.label(
+                            RichText::new("Bigger videos are compressed once to this size, then play from the copy. Applies to videos added or opened from now on.")
+                                .size(12.0)
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Max resolution");
+                            for &(edge, label) in settings::VIDEO_SIZES {
+                                if ui.selectable_value(&mut video_max_edge, edge, label).changed() {
+                                    action = Some(DialogAction::SetVideoMaxEdge(edge));
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Compressed copies: {}", format_bytes(*cache_bytes))).color(theme::TEXT_DIM));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let hint = settings::cache_dir().map(|d| d.display().to_string()).unwrap_or_default();
+                                if ui.add_enabled(*cache_bytes > 0, egui::Button::new("Clear cache")).on_hover_text(hint).clicked() {
+                                    action = Some(DialogAction::ClearCache);
+                                }
+                            });
+                        });
+                        ui.add_space(14.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Close").clicked() {
                                 close = true;
@@ -867,8 +940,16 @@ impl Board {
             Some(DialogAction::ResetFolder) => self.set_boards_dir(settings::default_boards_dir()),
             Some(DialogAction::SetAlwaysShowToolbar(on)) => {
                 self.settings.always_show_toolbar = on;
-                if let Err(e) = self.settings.save() {
-                    self.errors.push(format!("Couldn't save settings: {e}"));
+                self.save_settings();
+            }
+            Some(DialogAction::SetVideoMaxEdge(edge)) => {
+                self.settings.video_max_edge = edge;
+                self.save_settings();
+            }
+            Some(DialogAction::ClearCache) => {
+                proxy::clear_cache();
+                if let Some(Dialog::Settings { cache_bytes }) = &mut self.dialog {
+                    *cache_bytes = proxy::cache_size();
                 }
             }
             None => {}
@@ -1020,12 +1101,15 @@ impl Board {
             match &mut item.content {
                 Content::Media { media, .. } => {
                     media.update();
-                    let (texture, next_change) = media.current(now);
-                    if let Some(secs) = next_change {
-                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(secs));
-                    }
                     painter.add(theme::ITEM_SHADOW.as_shape(rect, radius));
-                    egui::Image::new((texture, rect.size())).corner_radius(radius).paint_at(ui, rect);
+                    if let Some(shape) = media.video_shape(rect, radius, ui.ctx().cumulative_pass_nr()) {
+                        painter.add(shape);
+                    } else if let Some((texture, next_change)) = media.current(now) {
+                        if let Some(secs) = next_change {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(secs));
+                        }
+                        egui::Image::new((texture, rect.size())).corner_radius(radius).paint_at(ui, rect);
+                    }
                 }
                 Content::Shape(shape) => {
                     shapes::paint(&painter, shape.kind, rect, shape.color, zoom);
@@ -1057,6 +1141,14 @@ impl Board {
                 pill(&painter, rect.left_top() + Vec2::splat(8.0), Align2::LEFT_TOP, badge, 10.0, Color32::from_black_alpha(170), theme::TEXT);
             }
             if let Some(player) = item.video()
+                && player.is_failed()
+            {
+                draw_broken(&painter, rect, radius);
+            } else if let Some(player) = item.video()
+                && player.is_waiting()
+            {
+                // Held until its compressed copy is ready; the compression screen covers the board.
+            } else if let Some(player) = item.video()
                 && rect.width() >= VIDEO_CONTROLS_MIN.x
                 && rect.height() >= VIDEO_CONTROLS_MIN.y
             {
@@ -1335,6 +1427,13 @@ impl Board {
                             } else if let Some(t) = scrub {
                                 action = Some(MenuAction::Scrub(t));
                             }
+                            if range.is_some()
+                                && menu_item(ui, RichText::new("Save loop as video…").color(theme::TEXT))
+                                    .on_hover_text("Cut from the original video, at full size")
+                                    .clicked()
+                            {
+                                action = Some(MenuAction::SaveLoop);
+                            }
                             ui.separator();
                         }
                         if matches!(target, Target::Link(_)) {
@@ -1353,7 +1452,7 @@ impl Board {
             // Picking a color keeps the menu open, so colors can be tried in a row.
             let close = area.response.clicked_elsewhere()
                 || ui.input(|i| i.key_pressed(Key::Escape))
-                || matches!(action, Some(MenuAction::EditText | MenuAction::Reverse | MenuAction::Remove));
+                || matches!(action, Some(MenuAction::EditText | MenuAction::Reverse | MenuAction::Remove | MenuAction::SaveLoop));
             // Don't close on the same right-click that opened it.
             if close && !menu_opened {
                 self.menu = None;
@@ -1391,6 +1490,7 @@ impl Board {
                         player.seek(t);
                     }
                 }
+                (Some(MenuAction::SaveLoop), Target::Item(id)) => self.save_loop(id),
                 (Some(MenuAction::Reverse), Target::Link(id)) => {
                     if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
                         std::mem::swap(&mut link.from, &mut link.to);
@@ -1487,7 +1587,79 @@ impl eframe::App for Board {
             .show(ui, |ui| self.board(ui));
         self.toolbar_overlay(ui);
         self.dialogs(ui.ctx());
+        self.errors.extend(clip::take_errors());
+        clip_status(ui.ctx());
+        compression_screen(ui.ctx());
     }
+
+    fn on_exit(&mut self) {
+        proxy::shutdown();
+        clip::shutdown();
+    }
+}
+
+/// A pill at the bottom of the window for each loop being saved, with its progress, and for a few
+/// seconds after it's saved.
+fn clip_status(ctx: &egui::Context) {
+    let exports = clip::exports();
+    if exports.is_empty() {
+        return;
+    }
+    // Nothing signals progress, so poll it.
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    egui::Area::new(egui::Id::unique("clip-status"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -16.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            for export in exports {
+                egui::Frame::popup(ui.style()).inner_margin(Margin::symmetric(12, 8)).corner_radius(8).show(ui, |ui| {
+                    ui.set_width(280.0);
+                    let title = match export.finished {
+                        Some(_) => "Saved".to_owned(),
+                        None => format!("Saving loop · {:.0}%", export.fraction * 100.0),
+                    };
+                    ui.label(RichText::new(title).strong().color(theme::TEXT));
+                    ui.add(egui::Label::new(RichText::new(&export.name).size(12.0).color(theme::TEXT_DIM)).truncate());
+                    if export.finished.is_none() {
+                        ui.add(egui::ProgressBar::new(export.fraction).desired_height(6.0));
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+}
+
+/// While compressed copies are being made, a screen over the whole window with the progress.
+/// Every video is paused meanwhile, and the board can't be used. It can't be dismissed: it goes
+/// away when the queue is done.
+fn compression_screen(ctx: &egui::Context) {
+    let Some(progress) = proxy::progress() else { return };
+    // Nothing signals progress, so poll it.
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    egui::Modal::new(egui::Id::unique("compression_screen"))
+        .backdrop_color(Color32::from_black_alpha(190))
+        .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(Margin::same(18)).corner_radius(10))
+        .show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Compressing videos").size(17.0).strong().color(theme::TEXT));
+            });
+            ui.add_space(8.0);
+            let step = (progress.done + 1).min(progress.total);
+            ui.label(RichText::new(format!("Video {step} of {}", progress.total)).color(theme::TEXT));
+            let name = progress.current.as_deref().unwrap_or("Waiting for the next video");
+            ui.add(egui::Label::new(RichText::new(name).size(12.0).color(theme::TEXT_DIM)).truncate());
+            ui.add_space(8.0);
+            let bar = match progress.fraction {
+                Some(f) => egui::ProgressBar::new(f).show_percentage(),
+                None => egui::ProgressBar::new(0.0).animate(true),
+            };
+            ui.add(bar);
+            ui.add_space(8.0);
+            ui.label(RichText::new("Videos are paused until every copy is made.").size(12.0).color(theme::TEXT_DIM));
+        });
 }
 
 /// New (pos, size) for an item being resized by `delta` from where the drag started. The edge/
@@ -1749,6 +1921,17 @@ fn video_controls(ui: &egui::Ui, painter: &egui::Painter, rect: Rect, player: &V
     active
 }
 
+/// A video whose compressed copy couldn't be made: the last frame dimmed, with a crossed-out circle.
+fn draw_broken(painter: &egui::Painter, rect: Rect, radius: f32) {
+    painter.rect_filled(rect, radius, Color32::from_black_alpha(110));
+    let center = rect.center();
+    painter.circle_filled(center, 20.0, Color32::from_black_alpha(150));
+    let stroke = Stroke::new(2.5, theme::TEXT);
+    painter.circle_stroke(center, 10.0, stroke);
+    let d = 10.0 * std::f32::consts::FRAC_1_SQRT_2;
+    painter.line_segment([center + Vec2::new(-d, -d), center + Vec2::new(d, d)], stroke);
+}
+
 /// Round "paused" marker in the middle of a video item that isn't showing its controls.
 fn draw_paused_badge(painter: &egui::Painter, center: Pos2) {
     painter.circle_filled(center, 20.0, Color32::from_black_alpha(150));
@@ -1844,6 +2027,12 @@ fn loop_section(ui: &mut egui::Ui, marks: &mut (f64, f64), current: Option<(f64,
 }
 
 /// A loop handle's time: like `format_time`, keeping tenths when there are any.
+/// `412 MB`-style size.
+fn format_bytes(bytes: u64) -> String {
+    let mb = bytes as f64 / (1 << 20) as f64;
+    if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") }
+}
+
 fn format_mark(secs: f64) -> String {
     let tenths = (secs * 10.0).round() as u64 % 10;
     if tenths == 0 { format_time(secs.round()) } else { format!("{}.{tenths}", format_time(secs.floor())) }

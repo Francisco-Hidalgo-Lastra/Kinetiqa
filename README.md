@@ -10,7 +10,9 @@ reopened later.
 
 ## Features
 
-- Videos play on the board through ffmpeg, with play/pause and seeking.
+- Videos play on the board through ffmpeg, with play/pause and seeking. On NVIDIA GPUs, NVDEC decodes them, and the board converts the frames to RGB in a shader. Other machines decode on the CPU.
+- Videos larger than the max resolution in Settings are compressed once to a cached copy, and the board plays that copy. The copy is encoded on an NVIDIA GPU with NVENC. While copies are being made, every video is paused and a screen over the whole window shows the progress. If the copy can't be made, for example without a working NVENC, the video shows as broken and doesn't play.
+- Right-click a video to loop a section of it. "Save loop as video" cuts that section from the original file, at full size and with its audio, and encodes it with NVENC.
 - Media loads on background threads, so the interface never freezes.
 - Flowchart shapes and arrows, with text you can type inside them.
 
@@ -21,3 +23,13 @@ You need [Rust](https://rustup.rs) and ffmpeg installed.
 ```sh
 cargo run --release
 ```
+
+### Using a separate ffmpeg for compression
+
+Each ffmpeg release needs a minimum NVIDIA driver for NVENC. ffmpeg 9 needs driver 610 or newer, and older GPUs such as Pascal cards stop at driver 580. On those, NVENC fails, so no copies are made, large videos show as broken, and loops can't be saved. To get NVENC back, download an older static build, for example `ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz` from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases), and point Kinetiqa at its `ffmpeg` in `~/.config/kinetiqa/settings.json`:
+
+```json
+"compress_ffmpeg": "/home/you/.local/bin/ffmpeg-8.1"
+```
+
+Kinetiqa uses that binary only to make the compressed copies. Playback still uses the ffmpeg on PATH. Kinetiqa prints which encoder it picked on the first compression.
