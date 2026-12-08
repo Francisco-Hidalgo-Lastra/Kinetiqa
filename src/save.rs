@@ -39,9 +39,17 @@ pub struct ItemFile {
     /// Top-left corner, board coordinates.
     pub pos: [f32; 2],
     pub size: [f32; 2],
+    /// Clockwise rotation of the content in degrees: 0, 90, 180 or 270. `size` is already the
+    /// rotated size.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation: u32,
     /// Videos: `[start, end]` seconds of a loop section, if one is set.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_range: Option<[f64; 2]>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize)]

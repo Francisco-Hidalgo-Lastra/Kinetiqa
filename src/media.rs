@@ -124,11 +124,11 @@ impl Media {
         }
     }
 
-    /// For a video, the shape drawing its current frame in `rect`. `pass` is egui's
-    /// `cumulative_pass_nr`.
-    pub fn video_shape(&self, rect: egui::Rect, radius: f32, pass: u64) -> Option<egui::Shape> {
+    /// For a video, the shape drawing its current frame in `rect`, turned `turns` quarter turns
+    /// clockwise. `pass` is egui's `cumulative_pass_nr`.
+    pub fn video_shape(&self, rect: egui::Rect, radius: f32, turns: u8, pass: u64) -> Option<egui::Shape> {
         match self {
-            Self::Video { id, frame, .. } => Some(yuv::shape(*id, Arc::clone(frame), rect, radius, pass)),
+            Self::Video { id, frame, .. } => Some(yuv::shape(*id, Arc::clone(frame), rect, radius, turns, pass)),
             _ => None,
         }
     }

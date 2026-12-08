@@ -15,6 +15,7 @@ reopened later.
 - Right-click a video to loop a section of it. "Save loop as video" cuts that section from the original file, at full size and with its audio, and encodes it with NVENC.
 - Media loads on background threads, so the interface never freezes.
 - Flowchart shapes and arrows, with text you can type inside them.
+- Turn any item by 90°: press R (Shift+R turns it the other way), or right-click it and pick "Rotate right" or "Rotate left". Text inside shapes stays upright, and boards save the rotation.
 
 ## Building
 

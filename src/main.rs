@@ -65,7 +65,10 @@ struct Item {
     content: Content,
     /// Top-left corner in board coordinates.
     pos: Pos2,
+    /// On-board size, after rotation: a quarter turn swaps width and height.
     size: Vec2,
+    /// Clockwise quarter turns of the content, 0 to 3. Labels stay upright.
+    turns: u8,
 }
 
 /// What a board item shows.
@@ -118,6 +121,8 @@ enum MenuAction {
     Scrub(f64),
     /// Save the video's loop section as a new video file.
     SaveLoop,
+    /// Turn the item a quarter turn: clockwise when true.
+    Rotate(bool),
     Remove,
 }
 
@@ -199,7 +204,7 @@ enum Place {
     At(Pos2),
     /// Restored from a board file, with an id reserved in saved z-order (loads finish in any
     /// order, so the id is what puts it back at the right depth).
-    Exact { id: u64, pos: Pos2, size: Vec2, loop_range: Option<(f64, f64)> },
+    Exact { id: u64, pos: Pos2, size: Vec2, turns: u8, loop_range: Option<(f64, f64)> },
 }
 
 struct Board {
@@ -353,17 +358,17 @@ impl Board {
                 Place::At(center) => {
                     let size = Vec2::new(DEFAULT_WIDTH, DEFAULT_WIDTH * h as f32 / w as f32);
                     let id = self.new_id();
-                    self.items.push(Item { id, content, pos: center - size / 2.0, size });
+                    self.items.push(Item { id, content, pos: center - size / 2.0, size, turns: 0 });
                     self.select(id);
                 }
-                Place::Exact { id, pos, size, loop_range } => {
+                Place::Exact { id, pos, size, turns, loop_range } => {
                     if let Some(player) = media_video(&content) {
                         player.set_loop(loop_range);
                     }
                     // Below everything with a higher id: later restored items and anything added
                     // since opening.
                     let idx = self.items.iter().position(|i| i.id > id).unwrap_or(self.items.len());
-                    self.items.insert(idx, Item { id, content, pos, size });
+                    self.items.insert(idx, Item { id, content, pos, size, turns });
                 }
             }
         }
@@ -398,7 +403,7 @@ impl Board {
             pos += Vec2::splat(24.0);
         }
         let id = self.new_id();
-        self.items.push(Item { id, content: Content::Shape(shapes::Shape::new(kind)), pos, size });
+        self.items.push(Item { id, content: Content::Shape(shapes::Shape::new(kind)), pos, size, turns: 0 });
         self.select(id);
     }
 
@@ -463,7 +468,8 @@ impl Board {
                         (None, Some(shape))
                     }
                 };
-                save::ItemFile { path, shape, pos: item.pos.into(), size: item.size.into(), loop_range }
+                let rotation = u32::from(item.turns) * 90;
+                save::ItemFile { path, shape, pos: item.pos.into(), size: item.size.into(), rotation, loop_range }
             })
             .collect();
         // Links refer to items by their index in the saved list (ids aren't kept across saves).
@@ -499,15 +505,17 @@ impl Board {
             let id = self.new_id();
             ids.push(id);
             let (pos, size) = (Pos2::from(item.pos), Vec2::from(item.size).max(Vec2::splat(MIN_EDGE)));
+            // Rounded to the nearest quarter turn, in case the file was edited by hand.
+            let turns = ((item.rotation % 360 + 45) / 90 % 4) as u8;
             if let Some(s) = item.shape {
                 // Shapes need no loading. Pushed in saved order, so media finishing later still
                 // slots in at the right depth (below any higher id).
                 let [r, g, b] = s.color;
                 let shape = shapes::Shape { kind: s.kind, text: s.text, color: Color32::from_rgb(r, g, b) };
-                self.items.push(Item { id, content: Content::Shape(shape), pos, size });
+                self.items.push(Item { id, content: Content::Shape(shape), pos, size, turns });
             } else if let Some(path) = item.path {
                 let loop_range = item.loop_range.map(|[a, b]| (a, b));
-                self.spawn_load(ctx, path, Place::Exact { id, pos, size, loop_range });
+                self.spawn_load(ctx, path, Place::Exact { id, pos, size, turns, loop_range });
             }
         }
         for link in board.links {
@@ -562,6 +570,15 @@ impl Board {
             return;
         }
         clip::save(path.clone(), dst, start, end);
+    }
+
+    /// Turn item `id` a quarter turn around its center, clockwise or counter-clockwise.
+    fn rotate(&mut self, id: u64, clockwise: bool) {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else { return };
+        item.turns = (item.turns + if clockwise { 1 } else { 3 }) % 4;
+        let center = item.pos + item.size / 2.0;
+        item.size = item.size.yx();
+        item.pos = center - item.size / 2.0;
     }
 
     fn remove(&mut self, id: u64) {
@@ -1102,20 +1119,26 @@ impl Board {
                 Content::Media { media, .. } => {
                     media.update();
                     painter.add(theme::ITEM_SHADOW.as_shape(rect, radius));
-                    if let Some(shape) = media.video_shape(rect, radius, ui.ctx().cumulative_pass_nr()) {
+                    if let Some(shape) = media.video_shape(rect, radius, item.turns, ui.ctx().cumulative_pass_nr()) {
                         painter.add(shape);
                     } else if let Some((texture, next_change)) = media.current(now) {
                         if let Some(secs) = next_change {
                             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(secs));
                         }
-                        egui::Image::new((texture, rect.size())).corner_radius(radius).paint_at(ui, rect);
+                        // Laid out unrotated around the same center, then turned into `rect`.
+                        let upright = shapes::upright(rect, item.turns);
+                        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                        let image = egui::epaint::RectShape::filled(upright, radius, Color32::WHITE)
+                            .with_texture(texture, full)
+                            .with_angle(f32::from(item.turns) * std::f32::consts::FRAC_PI_2);
+                        painter.add(image);
                     }
                 }
                 Content::Shape(shape) => {
-                    shapes::paint(&painter, shape.kind, rect, shape.color, zoom);
+                    shapes::paint(&painter, shape.kind, rect, item.turns, shape.color, zoom);
                     // While editing, the text field below shows the label instead.
                     if !editing {
-                        shapes::paint_text(&painter, shape.kind, rect, &shape.text, zoom);
+                        shapes::paint_text(&painter, shape.kind, rect, item.turns, &shape.text, zoom);
                     }
                 }
             }
@@ -1164,7 +1187,7 @@ impl Board {
             // Label editor, laid over the label area. Registered after the item, so typing and
             // selecting text win over the item's own clicks/drags.
             if editing && let Content::Shape(shape) = &mut item.content {
-                let area = shapes::text_rect(shape.kind, rect, zoom);
+                let area = shapes::text_rect(shape.kind, rect, item.turns, zoom);
                 let edit = egui::TextEdit::multiline(&mut shape.text)
                     .id(egui::Id::unique(("shape-text", item.id)))
                     .frame(egui::Frame::NONE)
@@ -1436,6 +1459,14 @@ impl Board {
                             }
                             ui.separator();
                         }
+                        if matches!(target, Target::Item(_)) {
+                            if menu_item(ui, RichText::new("Rotate right").color(theme::TEXT)).on_hover_text("90° clockwise · R").clicked() {
+                                action = Some(MenuAction::Rotate(true));
+                            }
+                            if menu_item(ui, RichText::new("Rotate left").color(theme::TEXT)).on_hover_text("90° counter-clockwise · Shift+R").clicked() {
+                                action = Some(MenuAction::Rotate(false));
+                            }
+                        }
                         if matches!(target, Target::Link(_)) {
                             if menu_item(ui, RichText::new("Edit label").color(theme::TEXT)).on_hover_text("Or double-click the arrow · Enter").clicked() {
                                 action = Some(MenuAction::EditText);
@@ -1449,7 +1480,7 @@ impl Board {
                         }
                     });
                 });
-            // Picking a color keeps the menu open, so colors can be tried in a row.
+            // Picking a color or rotating keeps the menu open, so either can be repeated.
             let close = area.response.clicked_elsewhere()
                 || ui.input(|i| i.key_pressed(Key::Escape))
                 || matches!(action, Some(MenuAction::EditText | MenuAction::Reverse | MenuAction::Remove | MenuAction::SaveLoop));
@@ -1491,6 +1522,7 @@ impl Board {
                     }
                 }
                 (Some(MenuAction::SaveLoop), Target::Item(id)) => self.save_loop(id),
+                (Some(MenuAction::Rotate(clockwise)), Target::Item(id)) => self.rotate(id, clockwise),
                 (Some(MenuAction::Reverse), Target::Link(id)) => {
                     if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
                         std::mem::swap(&mut link.from, &mut link.to);
@@ -1569,6 +1601,13 @@ impl Board {
             && let Some(id) = self.selected_link
         {
             self.editing = Some((id, true));
+        }
+        // R turns the selected items clockwise, Shift+R counter-clockwise, each around its center.
+        if !wants_keyboard && ui.input(|i| i.key_pressed(Key::R) && !i.modifiers.command && !i.modifiers.alt) {
+            let clockwise = !ui.input(|i| i.modifiers.shift);
+            for id in self.selected.clone() {
+                self.rotate(id, clockwise);
+            }
         }
         // Delete / Backspace removes the selected items or arrow.
         if !wants_keyboard && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
@@ -1803,7 +1842,7 @@ fn shape_entry(ui: &mut egui::Ui, kind: ShapeKind) -> egui::Response {
     if kind == ShapeKind::Text {
         painter.text(icon.center(), Align2::CENTER_CENTER, "Aa", egui::FontId::proportional(14.0), theme::TEXT);
     } else {
-        shapes::paint(painter, kind, icon, kind.default_color(), 0.6);
+        shapes::paint(painter, kind, icon, 0, kind.default_color(), 0.6);
     }
     painter.text(Pos2::new(icon.right() + 12.0, rect.center().y), Align2::LEFT_CENTER, kind.label(), egui::FontId::proportional(13.5), theme::TEXT);
     response

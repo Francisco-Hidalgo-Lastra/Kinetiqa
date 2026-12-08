@@ -148,9 +148,10 @@ unsafe impl Send for Video {}
 unsafe impl Sync for Video {}
 
 /// A shape drawing video `id` showing `frame` in `rect`, with corners rounded by `radius`
-/// (both in points). Painted in order with egui's shapes, so overlays drawn after it cover it.
-pub fn shape(id: u64, frame: Arc<Frame>, rect: Rect, radius: f32, pass: u64) -> egui::Shape {
-    egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(rect, Paint { id, frame, rect, radius, pass }))
+/// (both in points), turned `turns` quarter turns clockwise. `rect` is the turned size. Painted
+/// in order with egui's shapes, so overlays drawn after it cover it.
+pub fn shape(id: u64, frame: Arc<Frame>, rect: Rect, radius: f32, turns: u8, pass: u64) -> egui::Shape {
+    egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(rect, Paint { id, frame, rect, radius, turns, pass }))
 }
 
 struct Paint {
@@ -158,6 +159,7 @@ struct Paint {
     frame: Arc<Frame>,
     rect: Rect,
     radius: f32,
+    turns: u8,
     pass: u64,
 }
 
@@ -169,7 +171,7 @@ struct Uniforms {
     rect: [f32; 4],
     screen: [f32; 2],
     radius: f32,
-    /// Bit 0: BT.601. Bit 1: full range. Bit 2: sRGB target.
+    /// Bit 0: BT.601. Bit 1: full range. Bit 2: sRGB target. Bits 3 and 4: clockwise quarter turns.
     flags: u32,
 }
 
@@ -203,7 +205,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             video.shown = frame;
         }
         let ppp = screen.pixels_per_point;
-        let flags = u32::from(frame.color.bt601) | u32::from(frame.color.full_range) << 1 | u32::from(res.srgb_target) << 2;
+        let flags = u32::from(frame.color.bt601) | u32::from(frame.color.full_range) << 1 | u32::from(res.srgb_target) << 2 | u32::from(self.turns % 4) << 3;
         let uniforms = Uniforms {
             rect: [self.rect.min.x * ppp, self.rect.min.y * ppp, self.rect.width() * ppp, self.rect.height() * ppp],
             screen: [screen.size_in_pixels[0] as f32, screen.size_in_pixels[1] as f32],
@@ -318,9 +320,17 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(in: Out) -> @location(0) vec4<f32> {
-    var y = textureSample(ty, smp, in.uv).r;
-    var cb = textureSample(tu, smp, in.uv).r - 0.5;
-    var cr = textureSample(tv, smp, in.uv).r - 0.5;
+    // `in.uv` is the spot on the turned rect; `t` is where that spot is in the frame.
+    var t = in.uv;
+    switch (u.flags >> 3u) & 3u {
+        case 1u: { t = vec2<f32>(in.uv.y, 1.0 - in.uv.x); }
+        case 2u: { t = vec2<f32>(1.0 - in.uv.x, 1.0 - in.uv.y); }
+        case 3u: { t = vec2<f32>(1.0 - in.uv.y, in.uv.x); }
+        default: {}
+    }
+    var y = textureSample(ty, smp, t).r;
+    var cb = textureSample(tu, smp, t).r - 0.5;
+    var cr = textureSample(tv, smp, t).r - 0.5;
     if (u.flags & 2u) == 0u {
         y = (y - 16.0 / 255.0) * (255.0 / 219.0);
         cb = cb * (255.0 / 224.0);

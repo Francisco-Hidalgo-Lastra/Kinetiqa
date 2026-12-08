@@ -167,50 +167,89 @@ fn bar_inset(r: Rect, zoom: f32) -> f32 {
     (r.width() * 0.08).min(12.0 * zoom)
 }
 
-/// Paint the shape's body (fill + outline) in `rect`. Labels are separate (`paint_text`).
-pub fn paint(painter: &Painter, kind: ShapeKind, rect: Rect, color: Color32, zoom: f32) {
-    let r = rect;
-    let fill = fill_for(color);
-    let stroke = Stroke::new((1.5 * zoom).clamp(1.0, 3.0), color);
-    let polygon = |points: Vec<Pos2>| {
-        painter.add(egui::Shape::convex_polygon(points, fill, stroke));
-    };
-    match kind {
-        ShapeKind::Process => {
-            painter.rect(r, 3.0 * zoom, fill, stroke, egui::StrokeKind::Middle);
-        }
-        ShapeKind::Terminal => {
-            painter.rect(r, r.height().min(r.width()) / 2.0, fill, stroke, egui::StrokeKind::Middle);
-        }
-        ShapeKind::Predefined => {
-            painter.rect(r, 2.0 * zoom, fill, stroke, egui::StrokeKind::Middle);
-            let inset = bar_inset(r, zoom);
-            for x in [r.left() + inset, r.right() - inset] {
-                painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], stroke);
+/// `rect` with the same center, before `turns` clockwise quarter turns: width and height swap
+/// back for an odd number of turns.
+pub fn upright(rect: Rect, turns: u8) -> Rect {
+    if turns % 2 == 1 { Rect::from_center_size(rect.center(), rect.size().yx()) } else { rect }
+}
+
+/// `p` turned `turns` quarter turns clockwise around `center`.
+fn turn_point(p: Pos2, center: Pos2, turns: u8) -> Pos2 {
+    let mut d = p - center;
+    for _ in 0..turns % 4 {
+        // Clockwise on screen, where y points down.
+        d = Vec2::new(-d.y, d.x);
+    }
+    center + d
+}
+
+/// `r` turned `turns` quarter turns clockwise around `center`.
+fn turn_rect(r: Rect, center: Pos2, turns: u8) -> Rect {
+    let size = if turns % 2 == 1 { r.size().yx() } else { r.size() };
+    Rect::from_center_size(turn_point(r.center(), center, turns), size)
+}
+
+/// Turn a shape built by `paint` around `center`. Covers the kinds of shape `paint` makes.
+fn turn_shape(shape: &mut egui::Shape, center: Pos2, turns: u8) {
+    let turn = |p: &mut Pos2| *p = turn_point(*p, center, turns);
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter_mut().for_each(|s| turn_shape(s, center, turns)),
+        egui::Shape::Rect(r) => r.rect = turn_rect(r.rect, center, turns),
+        egui::Shape::LineSegment { points, .. } => points.iter_mut().for_each(turn),
+        egui::Shape::Path(path) => path.points.iter_mut().for_each(turn),
+        egui::Shape::Ellipse(e) => {
+            turn(&mut e.center);
+            if turns % 2 == 1 {
+                e.radius = e.radius.yx();
             }
         }
-        ShapeKind::Decision => polygon(vec![r.center_top(), r.right_center(), r.center_bottom(), r.left_center()]),
+        egui::Shape::Mesh(mesh) => Arc::make_mut(mesh).vertices.iter_mut().for_each(|v| turn(&mut v.pos)),
+        _ => {}
+    }
+}
+
+/// Paint the shape's body (fill + outline) in `rect`, turned `turns` quarter turns clockwise.
+/// `rect` is the turned size. Labels are separate (`paint_text`).
+pub fn paint(painter: &Painter, kind: ShapeKind, rect: Rect, turns: u8, color: Color32, zoom: f32) {
+    // Built upright around the same center, then turned.
+    let r = upright(rect, turns);
+    let fill = fill_for(color);
+    let stroke = Stroke::new((1.5 * zoom).clamp(1.0, 3.0), color);
+    let mut out: Vec<egui::Shape> = Vec::new();
+    let polygon = |points: Vec<Pos2>| egui::Shape::convex_polygon(points, fill, stroke);
+    let rounded = |radius: f32| egui::Shape::Rect(egui::epaint::RectShape::new(r, radius, fill, stroke, egui::StrokeKind::Middle));
+    match kind {
+        ShapeKind::Process => out.push(rounded(3.0 * zoom)),
+        ShapeKind::Terminal => out.push(rounded(r.height().min(r.width()) / 2.0)),
+        ShapeKind::Predefined => {
+            out.push(rounded(2.0 * zoom));
+            let inset = bar_inset(r, zoom);
+            for x in [r.left() + inset, r.right() - inset] {
+                out.push(egui::Shape::line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], stroke));
+            }
+        }
+        ShapeKind::Decision => out.push(polygon(vec![r.center_top(), r.right_center(), r.center_bottom(), r.left_center()])),
         ShapeKind::Data => {
             let s = slant(kind, r);
-            polygon(vec![Pos2::new(r.left() + s, r.top()), r.right_top(), Pos2::new(r.right() - s, r.bottom()), r.left_bottom()]);
+            out.push(polygon(vec![Pos2::new(r.left() + s, r.top()), r.right_top(), Pos2::new(r.right() - s, r.bottom()), r.left_bottom()]));
         }
         ShapeKind::Preparation => {
             let s = slant(kind, r);
-            polygon(vec![
+            out.push(polygon(vec![
                 Pos2::new(r.left() + s, r.top()),
                 Pos2::new(r.right() - s, r.top()),
                 r.right_center(),
                 Pos2::new(r.right() - s, r.bottom()),
                 Pos2::new(r.left() + s, r.bottom()),
                 r.left_center(),
-            ]);
+            ]));
         }
         ShapeKind::Manual => {
             let s = slant(kind, r);
-            polygon(vec![r.left_top(), r.right_top(), Pos2::new(r.right() - s, r.bottom()), Pos2::new(r.left() + s, r.bottom())]);
+            out.push(polygon(vec![r.left_top(), r.right_top(), Pos2::new(r.right() - s, r.bottom()), Pos2::new(r.left() + s, r.bottom())]));
         }
         ShapeKind::Ellipse => {
-            painter.add(egui::Shape::Ellipse(egui::epaint::EllipseShape { center: r.center(), radius: r.size() / 2.0, angle: 0.0, fill, stroke }));
+            out.push(egui::Shape::Ellipse(egui::epaint::EllipseShape { center: r.center(), radius: r.size() / 2.0, angle: 0.0, fill, stroke }));
         }
         ShapeKind::Database => {
             let ry = cylinder_ry(r);
@@ -226,9 +265,9 @@ pub fn paint(painter: &Painter, kind: ShapeKind, rect: Rect, color: Color32, zoo
             use std::f32::consts::PI;
             // Silhouette (convex): back half of the top ellipse, then the front half of the bottom one.
             let outline: Vec<Pos2> = arc(top_c, PI, 2.0 * PI).chain(arc(bottom_c, 0.0, PI)).collect();
-            polygon(outline);
+            out.push(polygon(outline));
             // Front rim of the top ellipse.
-            painter.add(egui::Shape::line(arc(top_c, 0.0, PI).collect(), stroke));
+            out.push(egui::Shape::line(arc(top_c, 0.0, PI).collect(), stroke));
         }
         ShapeKind::Document => {
             // Not convex (wavy bottom), so fill with a fan from the center, which works for any
@@ -250,16 +289,21 @@ pub fn paint(painter: &Painter, kind: ShapeKind, rect: Rect, color: Color32, zoo
             for i in 0..n {
                 mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
             }
-            painter.add(mesh);
-            painter.add(egui::Shape::closed_line(points, stroke));
+            out.push(mesh.into());
+            out.push(egui::Shape::closed_line(points, stroke));
         }
         ShapeKind::Text => {}
     }
+    if !turns.is_multiple_of(4) {
+        out.iter_mut().for_each(|s| turn_shape(s, rect.center(), turns));
+    }
+    painter.extend(out);
 }
 
-/// The area inside the shape where its label wraps.
-pub fn text_rect(kind: ShapeKind, rect: Rect, zoom: f32) -> Rect {
-    let r = rect;
+/// The area inside the shape where its label wraps. `rect` and `turns` are as in `paint`; the
+/// label itself stays upright.
+pub fn text_rect(kind: ShapeKind, rect: Rect, turns: u8, zoom: f32) -> Rect {
+    let r = upright(rect, turns);
     let inner = match kind {
         ShapeKind::Decision => r.shrink2(r.size() / 4.0),
         ShapeKind::Ellipse => r.shrink2(r.size() * 0.15),
@@ -270,14 +314,14 @@ pub fn text_rect(kind: ShapeKind, rect: Rect, zoom: f32) -> Rect {
         ShapeKind::Database => Rect::from_min_max(Pos2::new(r.min.x, r.min.y + 2.0 * cylinder_ry(r)), Pos2::new(r.max.x, r.max.y - cylinder_ry(r))),
         ShapeKind::Process | ShapeKind::Text => r,
     };
-    let inner = inner.shrink(TEXT_PADDING * zoom);
+    let inner = turn_rect(inner, rect.center(), turns).shrink(TEXT_PADDING * zoom);
     // Never let the padding turn the rect inside out on tiny shapes.
     if inner.width() > 1.0 && inner.height() > 1.0 { inner } else { Rect::from_center_size(inner.center(), Vec2::splat(1.0)) }
 }
 
 /// Paint `text` centered in the shape. An empty frameless text shows a dim placeholder so it
 /// can still be found on the board.
-pub fn paint_text(painter: &Painter, kind: ShapeKind, rect: Rect, text: &str, zoom: f32) {
+pub fn paint_text(painter: &Painter, kind: ShapeKind, rect: Rect, turns: u8, text: &str, zoom: f32) {
     let size = FONT_SIZE * zoom;
     if size < MIN_FONT_SIZE {
         return;
@@ -287,7 +331,7 @@ pub fn paint_text(painter: &Painter, kind: ShapeKind, rect: Rect, text: &str, zo
         (true, _) => return,
         _ => (text, theme::TEXT),
     };
-    let inner = text_rect(kind, rect, zoom);
+    let inner = text_rect(kind, rect, turns, zoom);
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(size), color, inner.width());
     job.halign = Align::Center;
     let galley = painter.layout_job(job);
