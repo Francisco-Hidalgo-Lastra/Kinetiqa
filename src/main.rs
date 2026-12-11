@@ -2,6 +2,7 @@
 //! and arrows, move them around, remove them.
 
 mod clip;
+mod grid;
 mod media;
 mod save;
 mod proxy;
@@ -10,12 +11,14 @@ mod shapes;
 mod theme;
 mod yuv;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::SystemTime;
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, Align2, Color32, Key, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 
 use media::{IMAGE_EXTENSIONS, Loaded, Media, VIDEO_EXTENSIONS, VideoPlayer};
 use settings::Settings;
@@ -52,6 +55,7 @@ fn main() -> eframe::Result {
         theme::apply(&cc.egui_ctx);
         if let Some(render_state) = &cc.wgpu_render_state {
             yuv::init(render_state);
+            grid::init(render_state);
         }
         proxy::remove_leftovers();
         let board = Board::default();
@@ -74,7 +78,7 @@ struct Item {
 /// What a board item shows.
 enum Content {
     /// `path` is the file the media was loaded from; what a saved board refers to.
-    Media { media: Media, path: PathBuf },
+    Media { media: Media, path: PathBuf, shadow_cache: shapes::ShadowCache },
     Shape(shapes::Shape),
 }
 
@@ -107,6 +111,7 @@ struct Link {
     to: u64,
     /// Label painted at the arrow's midpoint; empty for none.
     text: String,
+    label_cache: shapes::GalleyCache,
 }
 
 /// What was picked in the right-click menu; applied after the menu's UI has run.
@@ -185,7 +190,7 @@ struct Drag {
     start_size: Vec2,
     /// Items moved together (the whole selection) with their positions when the drag started.
     /// Empty for resizes, which only ever affect the one item.
-    group: Vec<(u64, Pos2)>,
+    group: HashMap<u64, Pos2>,
 }
 
 /// Decoded media coming back from the loader thread.
@@ -207,11 +212,27 @@ enum Place {
     Exact { id: u64, pos: Pos2, size: Vec2, turns: u8, loop_range: Option<(f64, f64)> },
 }
 
+/// Pre-tessellated cache for all arrows and their labels on the board. Rebuilt only when link
+/// geometry, text, zoom, hover/selection, DPI scale, or font atlas changes; panning translates
+/// vertices and hit rectangles in-place.
+#[derive(Default)]
+struct LinksMeshCache {
+    geom_ver: u64,
+    geom_zoom_bits: u32,
+    geom_editing: Option<u64>,
+    geom_origin: Pos2,
+    hits: Vec<(u64, Pos2, Pos2, Option<Rect>)>,
+    mesh_key: (u64, u32, u32, [usize; 2], Option<u64>, Option<u64>, Option<u64>),
+    mesh_origin: Pos2,
+    pan_steps: u16,
+    meshes: Vec<Arc<egui::Mesh>>,
+}
+
 struct Board {
     items: Vec<Item>,
     next_id: u64,
     /// Selected items (ctrl+click adds/removes). Empty when nothing or only an arrow is selected.
-    selected: Vec<u64>,
+    selected: HashSet<u64>,
     /// Screen-space offset of the board origin from the canvas center (panning). Zero means
     /// (0, 0) is in the middle of the canvas — at startup, after re-centering, and regardless
     /// of the window size (which can still be settling during the first frames).
@@ -257,13 +278,23 @@ struct Board {
     dialog: Option<Dialog>,
     /// Bumped when a board is opened, so media still loading for the previous one is discarded.
     generation: u64,
+    /// Atomic mirror of `generation` so queued loader-pool jobs skip stale boards before decoding.
+    load_gen: Arc<AtomicU64>,
+    /// Reusable map of item screen rects for links/connecting, avoiding per-frame allocation.
+    item_rects: HashMap<u64, (Rect, Option<ShapeKind>)>,
+    /// Bumped whenever board-space item/link geometry or link text mutates.
+    board_geom_ver: u64,
+    /// Pre-tessellated cache for all board arrows and arrow labels.
+    links_cache: LinksMeshCache,
+    /// Cached bottom-right zoom/coords pill label: `((zoom_pct, cx, cy), text)`.
+    coords_cache: ((i32, i32, i32), String),
 }
 
 /// The modal dialogs (one at a time).
 enum Dialog {
     /// Naming the board on its first save or "save as". `focus` puts the cursor in the name
     /// field on the first frame.
-    SaveAs { name: String, focus: bool },
+    SaveAs { name: String, focus: bool, checked_name: String, replaces: bool },
     /// Picking one of the boards in the boards folder (listed when the dialog opened).
     Open(Vec<save::Entry>),
     /// `cache_bytes`: size of the compressed video copies, measured when the dialog opened.
@@ -287,7 +318,7 @@ impl Default for Board {
         Self {
             items: Vec::new(),
             next_id: 0,
-            selected: Vec::new(),
+            selected: HashSet::new(),
             pan: Vec2::ZERO,
             zoom: 1.0,
             zoom_to: None,
@@ -310,6 +341,11 @@ impl Default for Board {
             settings: Settings::load(),
             dialog: None,
             generation: 0,
+            load_gen: Arc::new(AtomicU64::new(0)),
+            item_rects: HashMap::new(),
+            board_geom_ver: 1,
+            links_cache: LinksMeshCache::default(),
+            coords_cache: ((i32::MIN, i32::MIN, i32::MIN), String::new()),
         }
     }
 }
@@ -328,10 +364,15 @@ impl Board {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let generation = self.generation;
+        let load_gen = Arc::clone(&self.load_gen);
         let video = media::VideoOptions {
             max_edge: self.settings.video_max_edge,
         };
-        std::thread::spawn(move || {
+        media::LoaderPool::global().submit(move || {
+            if load_gen.load(Ordering::Acquire) != generation {
+                let _ = tx.send(Decoded { path, result: Err(String::new()), place, generation });
+                return;
+            }
             let result = media::decode(&path, &ctx, video);
             let _ = tx.send(Decoded { path, result, place, generation });
             ctx.request_repaint();
@@ -353,7 +394,8 @@ impl Board {
             };
             let [w, h] = loaded.size();
             let media = loaded.upload(ctx, &decoded.path.display().to_string());
-            let content = Content::Media { media, path: decoded.path };
+            let content = Content::Media { media, path: decoded.path, shadow_cache: shapes::ShadowCache::default() };
+            self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
             match decoded.place {
                 Place::At(center) => {
                     let size = Vec2::new(DEFAULT_WIDTH, DEFAULT_WIDTH * h as f32 / w as f32);
@@ -380,14 +422,24 @@ impl Board {
     }
 
     fn select(&mut self, id: u64) {
-        self.selected = vec![id];
+        self.selected.clear();
+        self.selected.insert(id);
         self.selected_link = None;
     }
 
     /// Remove everything selected: the selected items, or the selected arrow.
     fn remove_selected(&mut self) {
-        for id in std::mem::take(&mut self.selected) {
-            self.remove(id);
+        if !self.selected.is_empty() {
+            let removed = std::mem::take(&mut self.selected);
+            self.items.retain(|item| !removed.contains(&item.id));
+            self.links.retain(|l| !removed.contains(&l.from) && !removed.contains(&l.to));
+            self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
+            if self.menu.is_some_and(|(target, _)| matches!(target, Target::Item(id) if removed.contains(&id))) {
+                self.menu = None;
+            }
+            if self.editing.is_some_and(|(e, _)| removed.contains(&e)) {
+                self.editing = None;
+            }
         }
         if let Some(id) = self.selected_link.take() {
             self.remove_link(id);
@@ -404,6 +456,7 @@ impl Board {
         }
         let id = self.new_id();
         self.items.push(Item { id, content: Content::Shape(shapes::Shape::new(kind)), pos, size, turns: 0 });
+        self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
         self.select(id);
     }
 
@@ -413,11 +466,13 @@ impl Board {
             return;
         }
         let id = self.new_id();
-        self.links.push(Link { id, from, to, text });
+        self.links.push(Link { id, from, to, text, label_cache: shapes::GalleyCache::default() });
+        self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
     }
 
     fn remove_link(&mut self, id: u64) {
         self.links.retain(|l| l.id != id);
+        self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
         if self.selected_link == Some(id) {
             self.selected_link = None;
         }
@@ -433,6 +488,7 @@ impl Board {
         self.items.clear();
         self.links.clear();
         self.selected.clear();
+        self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
         (self.selected_link, self.drag, self.menu, self.connecting, self.editing, self.controls_hover) = (None, None, None, None, None, None);
     }
 
@@ -442,7 +498,7 @@ impl Board {
             Some(name) if !save_as => self.write(ctx, name.clone()),
             _ => {
                 let name = self.name.clone().unwrap_or_else(|| self.unused_name());
-                self.dialog = Some(Dialog::SaveAs { name, focus: true });
+                self.dialog = Some(Dialog::SaveAs { name, focus: true, checked_name: String::new(), replaces: false });
             }
         }
     }
@@ -495,6 +551,7 @@ impl Board {
             }
         };
         self.generation += 1;
+        self.load_gen.store(self.generation, Ordering::Release);
         self.clear();
         self.errors.clear();
         self.zoom_to = None;
@@ -511,7 +568,7 @@ impl Board {
                 // Shapes need no loading. Pushed in saved order, so media finishing later still
                 // slots in at the right depth (below any higher id).
                 let [r, g, b] = s.color;
-                let shape = shapes::Shape { kind: s.kind, text: s.text, color: Color32::from_rgb(r, g, b) };
+                let shape = shapes::Shape::with_fields(s.kind, s.text, Color32::from_rgb(r, g, b));
                 self.items.push(Item { id, content: Content::Shape(shape), pos, size, turns });
             } else if let Some(path) = item.path {
                 let loop_range = item.loop_range.map(|[a, b]| (a, b));
@@ -579,12 +636,14 @@ impl Board {
         let center = item.pos + item.size / 2.0;
         item.size = item.size.yx();
         item.pos = center - item.size / 2.0;
+        self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
     }
 
     fn remove(&mut self, id: u64) {
         self.items.retain(|item| item.id != id);
         self.links.retain(|l| l.from != id && l.to != id);
-        self.selected.retain(|&s| s != id);
+        self.selected.remove(&id);
+        self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
         if self.menu.is_some_and(|(target, _)| target == Target::Item(id)) {
             self.menu = None;
         }
@@ -613,9 +672,9 @@ impl Board {
         let save_key = egui::KeyboardShortcut::new(cmd, Key::S);
         let save_as_key = egui::KeyboardShortcut::new(cmd | egui::Modifiers::SHIFT, Key::S);
         // Check the longer shortcut first: consuming Ctrl+S would also match Ctrl+Shift+S.
-        let save_as_pressed = ctx.input_mut(|i| i.consume_shortcut(&save_as_key));
-        let save_pressed = ctx.input_mut(|i| i.consume_shortcut(&save_key));
-        let open_pressed = ctx.input_mut(|i| i.consume_shortcut(&open_key));
+        let (save_as_pressed, save_pressed, open_pressed) = ctx.input_mut(|i| {
+            (i.consume_shortcut(&save_as_key), i.consume_shortcut(&save_key), i.consume_shortcut(&open_key))
+        });
         if open_pressed {
             self.dialog = Some(Dialog::Open(save::list(&self.settings.boards_dir)));
         }
@@ -676,9 +735,9 @@ impl Board {
             brand(ui);
             ui.add_space(10.0);
 
-            let all_media: Vec<&str> = IMAGE_EXTENSIONS.iter().chain(VIDEO_EXTENSIONS).copied().collect();
-            if primary_button(ui, "+  Add media").on_hover_text("Add images, GIFs or videos at the view center").clicked()
-                && let Some(paths) = rfd::FileDialog::new()
+            if primary_button(ui, "+  Add media").on_hover_text("Add images, GIFs or videos at the view center").clicked() {
+                let all_media: Vec<&str> = IMAGE_EXTENSIONS.iter().chain(VIDEO_EXTENSIONS).copied().collect();
+                if let Some(paths) = rfd::FileDialog::new()
                     .add_filter("Images & videos", &all_media)
                     .add_filter("Images", IMAGE_EXTENSIONS)
                     .add_filter("Videos", VIDEO_EXTENSIONS)
@@ -686,6 +745,7 @@ impl Board {
                 {
                     self.load(ui.ctx(), paths, self.view_center);
                 }
+            }
             let mut add = None;
             ui.menu_button("Shapes", |ui| {
                 ui.label(RichText::new("FLOWCHART SHAPES").size(10.5).color(theme::TEXT_DIM));
@@ -805,7 +865,7 @@ impl Board {
                     ui.label(RichText::new(format!("{text} {}", dir.display())).size(12.0).color(theme::TEXT_DIM));
                 };
                 match dialog {
-                    Dialog::SaveAs { name, focus } => {
+                    Dialog::SaveAs { name, focus, checked_name, replaces } => {
                         ui.label(RichText::new("Save board").size(17.0).strong().color(theme::TEXT));
                         folder_note(ui, "In");
                         ui.add_space(10.0);
@@ -814,8 +874,12 @@ impl Board {
                             edit.request_focus();
                         }
                         let checked = save::check_name(name);
-                        let replaces = checked
-                            .is_ok_and(|n| current.as_deref() != Some(n) && save::path_for(&dir, n).exists());
+                        if *checked_name != *name {
+                            checked_name.clone_from(name);
+                            *replaces = checked
+                                .is_ok_and(|n| current.as_deref() != Some(n) && save::path_for(&dir, n).exists());
+                        }
+                        let replaces = *replaces;
                         match checked {
                             Err(e) if !name.trim().is_empty() => {
                                 ui.label(RichText::new(e).size(12.0).color(theme::DANGER));
@@ -976,7 +1040,26 @@ impl Board {
     fn board(&mut self, ui: &mut egui::Ui) {
         let (canvas, background) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(canvas);
-        painter.rect_filled(canvas, CornerRadius::ZERO, theme::CANVAS);
+
+        // Coalesce frame-wide input queries into one lock acquisition.
+        let (now, shift, multi, hover_pos, latest_pos, zoom_factor, files_hovered, dropped) = ui.input(|i| {
+            let factor = i.zoom_delta() * (i.smooth_scroll_delta.y * ZOOM_SPEED).exp();
+            let dropped: Vec<PathBuf> = if i.raw.dropped_files.is_empty() {
+                Vec::new()
+            } else {
+                i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
+            };
+            (
+                i.time,
+                i.modifiers.shift,
+                i.modifiers.command,
+                i.pointer.hover_pos(),
+                i.pointer.latest_pos(),
+                factor,
+                !i.raw.hovered_files.is_empty(),
+                dropped,
+            )
+        });
 
         // Background: drag to pan. Clicks (deselect, or pick an arrow) are handled after the
         // item loop, once this frame's arrow positions are known.
@@ -986,19 +1069,17 @@ impl Board {
 
         // Scroll wheel (or pinch / ctrl+scroll) zooms around the cursor. `rect_contains_pointer`
         // is layer-aware, so scrolling over the right-click menu doesn't zoom the board.
-        if ui.rect_contains_pointer(canvas)
-            && let Some(cursor) = ui.input(|i| i.pointer.hover_pos())
+        if zoom_factor != 1.0
+            && let Some(cursor) = hover_pos
+            && ui.rect_contains_pointer(canvas)
         {
-            let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta.y * ZOOM_SPEED).exp());
-            if factor != 1.0 {
-                self.zoom_around(canvas.center(), cursor, self.zoom * factor);
-            }
+            self.zoom_around(canvas.center(), cursor, self.zoom * zoom_factor);
         }
         if let Some(zoom) = self.zoom_to.take() {
             self.zoom_around(canvas.center(), canvas.center(), zoom);
         }
 
-        draw_dots(&painter, canvas, canvas.size() / 2.0 + self.pan, self.zoom);
+        grid::paint(&painter, canvas, canvas.size() / 2.0 + self.pan, self.zoom);
 
         let (pan, zoom) = (self.pan, self.zoom);
         self.view_center = (-pan / zoom).to_pos2();
@@ -1007,33 +1088,43 @@ impl Board {
         // Moving them here (not in the item loop) keeps the whole group in step in one frame.
         if let Some(drag) = &self.drag
             && !drag.group.is_empty()
-            && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
+            && let Some(pointer) = latest_pos
         {
             let delta = (pointer - drag.start_pointer) / zoom;
+            let mut moved = false;
             for item in &mut self.items {
-                if let Some(&(_, start)) = drag.group.iter().find(|(id, _)| *id == item.id) {
-                    item.pos = start + delta;
+                if let Some(&start) = drag.group.get(&item.id) {
+                    let new_pos = start + delta;
+                    if item.pos != new_pos {
+                        item.pos = new_pos;
+                        moved = true;
+                    }
                 }
+            }
+            if moved {
+                self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
             }
         }
         // Arrows go below every item, but where they end depends on where items are after this
         // frame's drag — so reserve their spot in the paint order now and fill it in after the loop.
-        let links_slot = painter.add(egui::Shape::Noop);
+        let links_slot = (!self.links.is_empty()).then(|| painter.add(egui::Shape::Noop));
         let mut bring_to_front = None;
         let mut menu_opened = false;
-        let now = ui.input(|i| i.time);
-        let shift = ui.input(|i| i.modifiers.shift);
-        // Ctrl (Cmd on macOS) + click adds items to the selection.
-        let multi = ui.input(|i| i.modifiers.command);
         let mut controls_hover = None;
         let mut start_editing = None;
         let mut start_connecting = None;
+        let ctx = ui.ctx().clone();
+        let pass_nr = ctx.cumulative_pass_nr();
+        let font_atlas_size = ui.fonts_mut(|f| f.font_image_size());
 
         for item in &mut self.items {
             let rect = Rect::from_min_size(to_screen(item.pos), item.size * zoom);
             // Grow the hit area slightly so edges can be grabbed from just outside the image.
             let hit = rect.expand(EDGE_GRAB);
             if !hit.intersects(canvas) {
+                if let Some(player) = item.video() {
+                    player.set_visible(false);
+                }
                 continue;
             }
             let response = ui.interact(hit, egui::Id::unique(("item", item.id)), Sense::click_and_drag());
@@ -1053,20 +1144,19 @@ impl Board {
                 // Ctrl+click toggles this item in the selection.
                 self.selected_link = None;
                 if in_selection {
-                    self.selected.retain(|&s| s != item.id);
+                    self.selected.remove(&item.id);
                 } else {
-                    self.selected.push(item.id);
+                    self.selected.insert(item.id);
                 }
                 bring_to_front = Some(item.id);
             } else if response.drag_started() || response.clicked() || response.secondary_clicked() {
                 // Pressing an item that's already selected keeps the rest of the selection so the
                 // group moves together; a plain click selects just this item. Ctrl+drag adds it.
                 if multi && response.drag_started() {
-                    if !in_selection {
-                        self.selected.push(item.id);
-                    }
+                    self.selected.insert(item.id);
                 } else if !in_selection || response.clicked() {
-                    self.selected = vec![item.id];
+                    self.selected.clear();
+                    self.selected.insert(item.id);
                 }
                 self.selected_link = None;
                 bring_to_front = Some(item.id);
@@ -1085,7 +1175,7 @@ impl Board {
                     start_pointer: pointer,
                     start_pos: item.pos,
                     start_size: item.size,
-                    group: Vec::new(),
+                    group: HashMap::new(),
                 });
                 self.menu = None;
             }
@@ -1098,7 +1188,12 @@ impl Board {
                 let delta = (pointer - drag.start_pointer) / zoom;
                 // Media keeps its aspect ratio; shapes stretch freely unless Shift is held.
                 let keep_aspect = item.shape_kind().is_none() || shift;
-                (item.pos, item.size) = resized(drag, delta, keep_aspect);
+                let (new_pos, new_size) = resized(drag, delta, keep_aspect);
+                if item.pos != new_pos || item.size != new_size {
+                    item.pos = new_pos;
+                    item.size = new_size;
+                    self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
+                }
             }
             if response.drag_stopped() {
                 self.drag = None;
@@ -1116,14 +1211,19 @@ impl Board {
             let radius = ITEM_RADIUS * zoom;
             let editing = self.editing.is_some_and(|(id, _)| id == item.id);
             match &mut item.content {
-                Content::Media { media, .. } => {
-                    media.update();
-                    painter.add(theme::ITEM_SHADOW.as_shape(rect, radius));
-                    if let Some(shape) = media.video_shape(rect, radius, item.turns, ui.ctx().cumulative_pass_nr()) {
+                Content::Media { media, shadow_cache, .. } => {
+                    if let Some(player) = media.video() {
+                        player.set_visible(true);
+                    }
+                    media.update(now);
+                    if rect.width() >= 24.0 && rect.height() >= 24.0 {
+                        shadow_cache.paint(&painter, &ctx, rect, item.size, radius, zoom);
+                    }
+                    if let Some(shape) = media.video_shape(rect, radius, item.turns, pass_nr) {
                         painter.add(shape);
                     } else if let Some((texture, next_change)) = media.current(now) {
                         if let Some(secs) = next_change {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(secs));
+                            ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs));
                         }
                         // Laid out unrotated around the same center, then turned into `rect`.
                         let upright = shapes::upright(rect, item.turns);
@@ -1135,11 +1235,7 @@ impl Board {
                     }
                 }
                 Content::Shape(shape) => {
-                    shapes::paint(&painter, shape.kind, rect, item.turns, shape.color, zoom);
-                    // While editing, the text field below shows the label instead.
-                    if !editing {
-                        shapes::paint_text(&painter, shape.kind, rect, item.turns, &shape.text, zoom);
-                    }
+                    shapes::paint_cached(&painter, &ctx, shape, rect, item.size, item.turns, zoom, editing, font_atlas_size);
                 }
             }
 
@@ -1249,86 +1345,173 @@ impl Board {
             self.menu = None;
         }
 
-        // On-screen rects of all items, after this frame's moves: arrow ends and connect targets.
-        let rects: HashMap<u64, (Rect, Option<ShapeKind>)> = self
-            .items
-            .iter()
-            .map(|i| (i.id, (Rect::from_min_size(to_screen(i.pos), i.size * zoom), i.shape_kind())))
-            .collect();
-        // Each drawable arrow's ends and its laid-out label (none while it's being edited: the
-        // text field shows it instead).
         let editing = self.editing.map(|(id, _)| id);
-        let segments: Vec<(u64, Pos2, Pos2, Option<shapes::LinkLabel>)> = self
-            .links
-            .iter()
-            .filter_map(|l| {
-                let (&(a, ka), &(b, kb)) = (rects.get(&l.from)?, rects.get(&l.to)?);
-                let (a, b) = (shapes::boundary_point(ka, a, b.center()), shapes::boundary_point(kb, b, a.center()));
-                let label = if editing == Some(l.id) { None } else { shapes::layout_link_label(&painter, &l.text, a.lerp(b, 0.5), zoom) };
-                Some((l.id, a, b, label))
-            })
-            .collect();
-        // Arrow whose label is under `p`, else the closest arrow within reach. Only asked for
-        // points on the bare background, so items always win over the arrows beneath them.
-        let link_at = |p: Pos2| {
-            segments.iter().rev().find(|s| s.3.as_ref().is_some_and(|l| l.2.contains(p))).map(|s| s.0).or_else(|| {
-                segments
-                    .iter()
-                    .map(|&(id, a, b, _)| (id, shapes::distance_to_segment(p, a, b)))
-                    .filter(|&(_, d)| d <= LINK_GRAB)
-                    .min_by(|x, y| x.1.total_cmp(&y.1))
-                    .map(|(id, _)| id)
-            })
-        };
-        let hovered_link = if background.dragged() { None } else { background.hover_pos().and_then(link_at) };
-        if hovered_link.is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if background.clicked() {
-            self.selected.clear();
-            self.selected_link = background.interact_pointer_pos().and_then(link_at);
-        }
-        if background.secondary_clicked()
-            && let Some(at) = background.interact_pointer_pos()
-            && let Some(id) = link_at(at)
-        {
-            self.selected.clear();
-            self.selected_link = Some(id);
-            self.menu = Some((Target::Link(id), at));
-            menu_opened = true;
-        }
-        // Double-clicking an arrow (or its label) edits its label.
-        if background.double_clicked()
-            && let Some(at) = background.interact_pointer_pos()
-            && let Some(id) = link_at(at)
-        {
-            self.selected.clear();
-            self.selected_link = Some(id);
-            self.editing = Some((id, true));
-            self.menu = None;
-        }
-        let mut arrows = Vec::new();
-        for (id, a, b, label) in segments {
-            let (color, width) = if self.selected_link == Some(id) {
-                (theme::ACCENT, 2.5)
-            } else if hovered_link == Some(id) {
-                (theme::TEXT, 2.0)
-            } else {
-                (theme::TEXT_DIM, 1.75)
-            };
-            shapes::paint_arrow(&mut arrows, a, b, (width * zoom).clamp(1.0, width * 2.0), color, zoom);
-            if let Some((at, galley, rect)) = label {
-                shapes::paint_link_label(&mut arrows, at, galley, rect, zoom);
+        let screen_origin = canvas.center() + pan;
+        let zoom_bits = zoom.to_bits();
+        let geom_stale = self.links_cache.geom_ver != self.board_geom_ver
+            || self.links_cache.geom_zoom_bits != zoom_bits
+            || self.links_cache.geom_editing != editing
+            || self.links_cache.pan_steps >= 512;
+        let need_rects = self.connecting.is_some() || (links_slot.is_some() && geom_stale);
+        if need_rects {
+            self.item_rects.clear();
+            self.item_rects.reserve(self.items.len());
+            for i in &self.items {
+                self.item_rects.insert(i.id, (Rect::from_min_size(to_screen(i.pos), i.size * zoom), i.shape_kind()));
             }
+        }
+        if let Some(links_slot) = links_slot {
+            // 1. Keep hit-test geometry (`hits`) in sync with board-space geometry & current pan.
+            if geom_stale {
+                let rects = &self.item_rects;
+                self.links_cache.hits.clear();
+                self.links_cache.hits.reserve(self.links.len());
+                for l in &mut self.links {
+                    let (Some(&(a, ka)), Some(&(b, kb))) = (rects.get(&l.from), rects.get(&l.to)) else {
+                        continue;
+                    };
+                    let (a, b) = (shapes::boundary_point(ka, a, b.center()), shapes::boundary_point(kb, b, a.center()));
+                    let label_rect = if editing == Some(l.id) {
+                        None
+                    } else {
+                        shapes::layout_link_label(&painter, &mut l.label_cache, &l.text, a.lerp(b, 0.5), zoom).map(|(_, _, r)| r)
+                    };
+                    self.links_cache.hits.push((l.id, a, b, label_rect));
+                }
+                self.links_cache.geom_ver = self.board_geom_ver;
+                self.links_cache.geom_zoom_bits = zoom_bits;
+                self.links_cache.geom_editing = editing;
+                self.links_cache.geom_origin = screen_origin;
+                // An arrow being edited can lose an end (its item removed); stop editing it then.
+                if let Some(id) = editing
+                    && let Some(link) = self.links.iter().find(|l| l.id == id)
+                    && !(rects.contains_key(&link.from) && rects.contains_key(&link.to))
+                {
+                    self.editing = None;
+                }
+            } else {
+                let delta = screen_origin - self.links_cache.geom_origin;
+                if delta != Vec2::ZERO {
+                    for (_, a, b, label_rect) in &mut self.links_cache.hits {
+                        *a += delta;
+                        *b += delta;
+                        if let Some(r) = label_rect {
+                            *r = r.translate(delta);
+                        }
+                    }
+                    self.links_cache.geom_origin = screen_origin;
+                }
+            }
+
+            // 2. Hit-test arrows only when pointer interacts with the bare background.
+            let link_at = |hits: &[(u64, Pos2, Pos2, Option<Rect>)], p: Pos2| {
+                hits.iter().rev().find(|s| s.3.is_some_and(|r| r.contains(p))).map(|s| s.0).or_else(|| {
+                    hits.iter()
+                        .map(|&(id, a, b, _)| (id, shapes::distance_to_segment(p, a, b)))
+                        .filter(|&(_, d)| d <= LINK_GRAB)
+                        .min_by(|x, y| x.1.total_cmp(&y.1))
+                        .map(|(id, _)| id)
+                })
+            };
+            let hovered_link = if background.dragged() {
+                None
+            } else {
+                background.hover_pos().and_then(|p| link_at(&self.links_cache.hits, p))
+            };
+            if hovered_link.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if background.clicked() {
+                self.selected.clear();
+                self.selected_link = background.interact_pointer_pos().and_then(|p| link_at(&self.links_cache.hits, p));
+            }
+            if background.secondary_clicked()
+                && let Some(at) = background.interact_pointer_pos()
+                && let Some(id) = link_at(&self.links_cache.hits, at)
+            {
+                self.selected.clear();
+                self.selected_link = Some(id);
+                self.menu = Some((Target::Link(id), at));
+                menu_opened = true;
+            }
+            // Double-clicking an arrow (or its label) edits its label.
+            if background.double_clicked()
+                && let Some(at) = background.interact_pointer_pos()
+                && let Some(id) = link_at(&self.links_cache.hits, at)
+            {
+                self.selected.clear();
+                self.selected_link = Some(id);
+                self.editing = Some((id, true));
+                self.menu = None;
+            }
+
+            // 3. Emit cached pre-tessellated mesh for all arrows + labels, rebuilding only when
+            //    geometry, selection/hover, zoom, DPI scale, or font atlas changes.
+            let ppp = ctx.pixels_per_point();
+            let mesh_key = (self.board_geom_ver, zoom_bits, ppp.to_bits(), font_atlas_size, self.selected_link, hovered_link, editing);
+            let mut extra_plate: Option<egui::Shape> = None;
+            if self.links_cache.mesh_key != mesh_key || self.links_cache.pan_steps >= 512 {
+                let mut arrows = Vec::with_capacity(self.links_cache.hits.len() * 4);
+                for (i, &(id, a, b, _)) in self.links_cache.hits.iter().enumerate() {
+                    let (color, width) = if self.selected_link == Some(id) {
+                        (theme::ACCENT, 2.5)
+                    } else if hovered_link == Some(id) {
+                        (theme::TEXT, 2.0)
+                    } else {
+                        (theme::TEXT_DIM, 1.75)
+                    };
+                    shapes::paint_arrow(&mut arrows, a, b, (width * zoom).clamp(1.0, width * 2.0), color, zoom);
+                    if editing != Some(id) {
+                        let idx = if self.links.get(i).is_some_and(|l| l.id == id) {
+                            Some(i)
+                        } else {
+                            self.links.iter().position(|l| l.id == id)
+                        };
+                        if let Some(idx) = idx {
+                            let link = &mut self.links[idx];
+                            if let Some((at, galley, rect)) = shapes::layout_link_label(&painter, &mut link.label_cache, &link.text, a.lerp(b, 0.5), zoom) {
+                                shapes::paint_link_label(&mut arrows, at, galley, rect, zoom);
+                            }
+                        }
+                    }
+                }
+                let clipped = if arrows.is_empty() {
+                    Vec::new()
+                } else {
+                    ctx.tessellate(vec![egui::epaint::ClippedShape::new(Rect::EVERYTHING, egui::Shape::Vec(arrows))], ppp)
+                };
+                self.links_cache.meshes.clear();
+                for p in clipped {
+                    if let egui::epaint::Primitive::Mesh(m) = p.primitive
+                        && !m.is_empty()
+                    {
+                        self.links_cache.meshes.push(Arc::new(m));
+                    }
+                }
+                self.links_cache.mesh_key = mesh_key;
+                self.links_cache.mesh_origin = screen_origin;
+                self.links_cache.pan_steps = 0;
+            } else {
+                let delta = screen_origin - self.links_cache.mesh_origin;
+                if delta != Vec2::ZERO {
+                    for mesh in &mut self.links_cache.meshes {
+                        Arc::make_mut(mesh).translate(delta);
+                    }
+                    self.links_cache.mesh_origin = screen_origin;
+                    self.links_cache.pan_steps += 1;
+                }
+            }
+
             // Label editor at the midpoint, on a plate that hides the line under the text.
-            if editing == Some(id)
+            if let Some(id) = editing
+                && let Some(&(_, a, b, _)) = self.links_cache.hits.iter().find(|h| h.0 == id)
                 && let Some(link) = self.links.iter_mut().find(|l| l.id == id)
             {
                 let font = egui::FontId::proportional(shapes::LINK_FONT_SIZE * zoom);
                 let lines = link.text.lines().count().max(1) as f32;
                 let size = Vec2::new(shapes::LINK_LABEL_WIDTH * zoom, ui.fonts_mut(|f| f.row_height(&font)) * lines);
                 let area = Rect::from_center_size(a.lerp(b, 0.5), size);
-                arrows.push(egui::Shape::rect_filled(area.expand2(Vec2::new(5.0, 2.0) * zoom), 4.0 * zoom, theme::CANVAS));
+                extra_plate = Some(egui::Shape::rect_filled(area.expand2(Vec2::new(5.0, 2.0) * zoom), 4.0 * zoom, theme::CANVAS));
                 let edit = egui::TextEdit::multiline(&mut link.text)
                     .id(egui::Id::unique(("link-text", id)))
                     .frame(egui::Frame::NONE)
@@ -1339,6 +1522,9 @@ impl Board {
                     .desired_width(area.width())
                     .min_size(area.size());
                 let edit = ui.put(area, edit);
+                if edit.changed() {
+                    self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
+                }
                 if let Some((_, focus)) = &mut self.editing
                     && std::mem::take(focus)
                 {
@@ -1348,20 +1534,29 @@ impl Board {
                     self.editing = None;
                 }
             }
+
+            if self.links_cache.meshes.len() == 1 && extra_plate.is_none() {
+                painter.set(links_slot, egui::Shape::Mesh(Arc::clone(&self.links_cache.meshes[0])));
+            } else {
+                let mut out = Vec::with_capacity(self.links_cache.meshes.len() + usize::from(extra_plate.is_some()));
+                for mesh in &self.links_cache.meshes {
+                    out.push(egui::Shape::Mesh(Arc::clone(mesh)));
+                }
+                if let Some(plate) = extra_plate {
+                    out.push(plate);
+                }
+                painter.set(links_slot, egui::Shape::Vec(out));
+            }
+        } else if background.clicked() {
+            self.selected.clear();
+            self.selected_link = None;
         }
-        // An arrow being edited can lose an end (its item removed); stop editing it then.
-        if let Some(id) = editing
-            && let Some(link) = self.links.iter().find(|l| l.id == id)
-            && !(rects.contains_key(&link.from) && rects.contains_key(&link.to))
-        {
-            self.editing = None;
-        }
-        painter.set(links_slot, egui::Shape::Vec(arrows));
 
         // New arrow being dragged out of a connect handle: preview it (snapped to the item under
         // the pointer, if any) and create it on release.
         if let Some(from) = self.connecting {
-            let pointer = ui.input(|i| i.pointer.latest_pos());
+            let rects = &self.item_rects;
+            let pointer = latest_pos;
             let target = pointer.and_then(|p| self.items.iter().rev().find(|i| i.id != from && rects[&i.id].0.contains(p)).map(|i| i.id));
             if let (Some(p), Some(&(a, ka))) = (pointer, rects.get(&from)) {
                 let (end, toward) = match target.and_then(|t| rects.get(&t)) {
@@ -1526,6 +1721,7 @@ impl Board {
                 (Some(MenuAction::Reverse), Target::Link(id)) => {
                     if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
                         std::mem::swap(&mut link.from, &mut link.to);
+                        self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
                     }
                 }
                 _ => {}
@@ -1535,7 +1731,6 @@ impl Board {
             self.loop_input = None;
         }
 
-        let files_hovered = ui.input(|i| !i.raw.hovered_files.is_empty());
         if self.items.is_empty() && self.pending == 0 && !files_hovered {
             draw_empty_state(&painter, canvas.center());
         }
@@ -1549,9 +1744,8 @@ impl Board {
         }
 
         // Files dropped onto the window land where the cursor is (or the center).
-        let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
-            let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(canvas.center());
+            let at = hover_pos.unwrap_or(canvas.center());
             let board_pos = ((at - canvas.center() - self.pan) / self.zoom).to_pos2();
             self.load(ui.ctx(), dropped, board_pos);
         }
@@ -1560,13 +1754,17 @@ impl Board {
         // Placed after the items so it's on top of them, both for painting and for clicks.
         let center = self.view_center;
         // `+ 0.0` turns -0.0 into 0.0, so it never reads "-0".
-        let label = format!("{:.0}%   x {:.0}   y {:.0}", self.zoom * 100.0, center.x.round() + 0.0, center.y.round() + 0.0);
+        let coords_key = ((self.zoom * 100.0).round() as i32, center.x.round() as i32, center.y.round() as i32);
+        if self.coords_cache.0 != coords_key {
+            self.coords_cache.0 = coords_key;
+            self.coords_cache.1 = format!("{:.0}%   x {:.0}   y {:.0}", self.zoom * 100.0, center.x.round() + 0.0, center.y.round() + 0.0);
+        }
         let margin = 14.0;
         let size = Vec2::new(200.0, 26.0);
         let coords_rect = Rect::from_min_size(canvas.max - size - Vec2::splat(margin), size);
         let pill_radius = size.y / 2.0;
         painter.add(egui::Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(110) }.as_shape(coords_rect, pill_radius));
-        let coords_button = egui::Button::new(RichText::new(label).monospace().size(12.0).color(theme::TEXT_DIM))
+        let coords_button = egui::Button::new(RichText::new(self.coords_cache.1.as_str()).monospace().size(12.0).color(theme::TEXT_DIM))
             .fill(theme::SURFACE)
             .stroke(Stroke::new(1.0, theme::BORDER))
             .corner_radius(pill_radius);
@@ -1580,38 +1778,54 @@ impl Board {
         // Board keys are ignored while a text field (e.g. a shape label) has focus.
         // Keys belong to the dialog while one is open, even when it has no text field.
         let wants_keyboard = ui.ctx().egui_wants_keyboard_input() || self.dialog.is_some();
-        // Space plays / pauses the selected video.
-        // Space plays / pauses the selected video (only when exactly one item is selected).
-        if !wants_keyboard && ui.input(|i| i.key_pressed(Key::Space))
-            && let [id] = self.selected[..]
-            && let Some(player) = self.items.iter().find(|i| i.id == id).and_then(|i| i.video()) {
+        if !wants_keyboard {
+            let (space, edit_key, rotate_key, delete_key) = ui.input(|i| {
+                (
+                    i.key_pressed(Key::Space),
+                    i.key_pressed(Key::Enter) || i.key_pressed(Key::F2),
+                    i.key_pressed(Key::R) && !i.modifiers.command && !i.modifiers.alt,
+                    i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+                )
+            });
+            let sole_selected = (self.selected.len() == 1).then(|| *self.selected.iter().next().unwrap());
+            // Space plays / pauses the selected video (only when exactly one item is selected).
+            if space
+                && let Some(id) = sole_selected
+                && let Some(player) = self.items.iter().find(|i| i.id == id).and_then(Item::video)
+            {
                 player.set_paused(!player.is_paused());
             }
-        // Enter / F2 starts typing into the selected shape (only when exactly one item is selected).
-        if !wants_keyboard && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::F2))
-            && let [id] = self.selected[..]
-            && let Some(item) = self.items.iter().find(|i| i.id == id)
-            && item.shape_kind().is_some()
-        {
-            self.editing = Some((item.id, true));
-        }
-        // ...or into the selected arrow's label.
-        if !wants_keyboard && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::F2))
-            && self.selected.is_empty()
-            && let Some(id) = self.selected_link
-        {
-            self.editing = Some((id, true));
-        }
-        // R turns the selected items clockwise, Shift+R counter-clockwise, each around its center.
-        if !wants_keyboard && ui.input(|i| i.key_pressed(Key::R) && !i.modifiers.command && !i.modifiers.alt) {
-            let clockwise = !ui.input(|i| i.modifiers.shift);
-            for id in self.selected.clone() {
-                self.rotate(id, clockwise);
+            // Enter / F2 starts typing into the selected shape or arrow label.
+            if edit_key {
+                if let Some(id) = sole_selected
+                    && let Some(item) = self.items.iter().find(|i| i.id == id)
+                    && item.shape_kind().is_some()
+                {
+                    self.editing = Some((item.id, true));
+                } else if self.selected.is_empty()
+                    && let Some(id) = self.selected_link
+                {
+                    self.editing = Some((id, true));
+                }
             }
-        }
-        // Delete / Backspace removes the selected items or arrow.
-        if !wants_keyboard && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
-            self.remove_selected();
+            // R turns the selected items clockwise, Shift+R counter-clockwise, each around its center.
+            if rotate_key && !self.selected.is_empty() {
+                let clockwise = !shift;
+                let step = if clockwise { 1 } else { 3 };
+                for item in &mut self.items {
+                    if self.selected.contains(&item.id) {
+                        item.turns = (item.turns + step) % 4;
+                        let center = item.pos + item.size * 0.5;
+                        item.size = item.size.yx();
+                        item.pos = center - item.size * 0.5;
+                    }
+                }
+                self.board_geom_ver = self.board_geom_ver.wrapping_add(1);
+            }
+            // Delete / Backspace removes the selected items or arrow.
+            if delete_key {
+                self.remove_selected();
+            }
         }
     }
 }
@@ -1755,42 +1969,6 @@ fn resized(drag: &Drag, delta: Vec2, keep_aspect: bool) -> (Pos2, Vec2) {
     (Pos2::new(x, y), size)
 }
 
-
-/// Subtle dot grid that moves with the board and scales with the zoom, with a brighter dot every
-/// `MAJOR_EVERY` cells in both directions. `origin` is where board (0, 0) sits relative to the
-/// canvas's top-left corner.
-fn draw_dots(painter: &egui::Painter, canvas: Rect, origin: Vec2, zoom: f32) {
-    const BOARD_SPACING: f32 = 28.0;
-    const MAJOR_EVERY: i64 = 4;
-    /// Dots closer than this on screen get coarsened, so zooming far out doesn't paint millions.
-    const MIN_SCREEN_SPACING: f32 = 7.0;
-    // Zoom is unbounded, so step the grid up by MAJOR_EVERY until it's sparse enough; each
-    // level's minor dots are the previous level's major ones, so the grid stays board-fixed.
-    let mut board_spacing = BOARD_SPACING;
-    while board_spacing * zoom < MIN_SCREEN_SPACING {
-        board_spacing *= MAJOR_EVERY as f32;
-    }
-    let spacing = board_spacing * zoom;
-    let ox = origin.x.rem_euclid(spacing);
-    let oy = origin.y.rem_euclid(spacing);
-    // Board-grid index of the first visible column/row, so major dots stay fixed to the board.
-    let first_col = ((ox - origin.x) / spacing).round() as i64;
-    let mut row = ((oy - origin.y) / spacing).round() as i64;
-    let mut y = canvas.top() + oy;
-    while y < canvas.bottom() {
-        let mut col = first_col;
-        let mut x = canvas.left() + ox;
-        while x < canvas.right() {
-            let major = col.rem_euclid(MAJOR_EVERY) == 0 && row.rem_euclid(MAJOR_EVERY) == 0;
-            let (radius, color) = if major { (1.6, theme::DOT_MAJOR) } else { (1.1, theme::DOT) };
-            painter.circle_filled(Pos2::new(x, y), radius, color);
-            x += spacing;
-            col += 1;
-        }
-        y += spacing;
-        row += 1;
-    }
-}
 
 /// "just now", "5 min ago", "3 h ago", "2 days ago".
 fn time_ago(now: SystemTime, then: SystemTime) -> String {
@@ -2110,4 +2288,234 @@ fn draw_empty_state(painter: &egui::Painter, center: Pos2) {
         egui::FontId::proportional(14.0),
         theme::TEXT_DIM,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn make_populated_board(ctx: &egui::Context, n_shapes: usize, n_links: usize, n_stills: usize) -> Board {
+        let mut board = Board::default();
+        board.settings.always_show_toolbar = true;
+        let tex = ctx.load_texture("bench-still", egui::ColorImage::filled([64, 64], Color32::GRAY), egui::TextureOptions::LINEAR);
+        for i in 0..n_shapes {
+            let kind = ShapeKind::ALL[i % ShapeKind::ALL.len()];
+            let id = board.new_id();
+            let col = (i % 10) as f32;
+            let row = (i / 10) as f32;
+            let mut shape = shapes::Shape::new(kind);
+            shape.text = format!("Step #{i}: Process data & validate output");
+            board.items.push(Item {
+                id,
+                content: Content::Shape(shape),
+                pos: Pos2::new(-800.0 + col * 190.0, -450.0 + row * 130.0),
+                size: kind.default_size(),
+                turns: (i % 4) as u8,
+            });
+        }
+        for i in 0..n_stills {
+            let id = board.new_id();
+            let col = (i % 10) as f32;
+            let row = (i / 10) as f32;
+            board.items.push(Item {
+                id,
+                content: Content::Media { media: Media::Still(tex.clone()), path: PathBuf::from("test.png"), shadow_cache: shapes::ShadowCache::default() },
+                pos: Pos2::new(-800.0 + col * 190.0, 350.0 + row * 150.0),
+                size: Vec2::new(160.0, 110.0),
+                turns: 0,
+            });
+        }
+        for i in 0..n_links.min(n_shapes.saturating_sub(1)) {
+            let from = board.items[i].id;
+            let to = board.items[i + 1].id;
+            board.connect(from, to, format!("edge {i}"));
+        }
+        board
+    }
+
+    fn run_frames(ctx: &egui::Context, board: &mut Board, frames: usize, pan_step: Vec2) -> (f64, f64, usize, usize) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+            ..Default::default()
+        };
+        for f in 0..2 {
+            raw.time = Some(f as f64 / 60.0);
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| board.board(ui));
+                board.toolbar_overlay(ui);
+            });
+            out.textures_delta.clear();
+            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+        }
+        let mut total_verts = 0usize;
+        let mut total_tris = 0usize;
+        let mut ui_ns = 0u128;
+        let mut tess_ns = 0u128;
+        for f in 0..frames {
+            board.pan += pan_step;
+            raw.time = Some((f + 2) as f64 / 60.0);
+            let t0 = Instant::now();
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| board.board(ui));
+                board.toolbar_overlay(ui);
+            });
+            out.textures_delta.clear();
+            let t1 = Instant::now();
+            let clipped = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let t2 = Instant::now();
+            ui_ns += (t1 - t0).as_nanos();
+            tess_ns += (t2 - t1).as_nanos();
+            if f == 0 {
+                for p in &clipped {
+                    if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                        total_verts += m.vertices.len();
+                        total_tris += m.indices.len() / 3;
+                    }
+                }
+            }
+        }
+        (ui_ns as f64 / 1e3 / frames as f64, tess_ns as f64 / 1e3 / frames as f64, total_verts, total_tris)
+    }
+
+    #[test]
+    fn test_frame_pool_recycling() {
+        let pool = yuv::FramePool::new([64, 64]);
+        let expected_bytes = yuv::Frame::bytes([64, 64]);
+        assert_eq!(expected_bytes, 64 * 64 * 3 / 2);
+
+        let buf1 = pool.acquire();
+        let ptr1 = buf1.as_ptr();
+        assert_eq!(buf1.len(), expected_bytes);
+        let frame1 = pool.wrap([64, 64], buf1, yuv::PixelFormat::Nv12, yuv::Color::default());
+        drop(frame1);
+
+        // Next acquire must reuse the exact same allocation.
+        let buf2 = pool.acquire();
+        assert_eq!(buf2.as_ptr(), ptr1);
+        assert_eq!(buf2.len(), expected_bytes);
+    }
+
+    #[test]
+    fn test_image_conversion_and_downscale() {
+        // 1. Small RGB8 (unscaled)
+        let img = media::test_rgb8_to_color_image(vec![10, 20, 30, 40, 50, 60], 2, 1);
+        assert_eq!(img.size, [2, 1]);
+        assert_eq!(img.pixels[0], Color32::from_rgb(10, 20, 30));
+        assert_eq!(img.pixels[1], Color32::from_rgb(40, 50, 60));
+
+        // 2. Large RGB8 bilinear downscale (3840x2160 solid color -> 2048x1152)
+        let mut solid = Vec::with_capacity(3840 * 2160 * 3);
+        for _ in 0..(3840 * 2160) {
+            solid.extend_from_slice(&[120, 180, 240]);
+        }
+        let down = media::test_rgb8_to_color_image(solid, 3840, 2160);
+        assert_eq!(down.size, [2048, 1152]);
+        assert_eq!(down.pixels[0], Color32::from_rgb(120, 180, 240));
+        assert_eq!(*down.pixels.last().unwrap(), Color32::from_rgb(120, 180, 240));
+
+        // 3. Very large RGBA8 box-area downscale (4200x400 -> 2048x195) with alpha
+        let mut rgba = Vec::with_capacity(4200 * 400 * 4);
+        for _ in 0..(4200 * 400) {
+            rgba.extend_from_slice(&[200, 100, 50, 255]);
+        }
+        let down_rgba = media::test_rgba8_to_color_image(rgba, 4200, 400);
+        assert_eq!(down_rgba.size[0], 2048);
+        assert_eq!(down_rgba.pixels[0], Color32::from_rgba_premultiplied(200, 100, 50, 255));
+
+        // 4. Unscaled RGBA8 transparent + opaque
+        let img_a = media::test_rgba8_to_color_image(vec![255, 0, 0, 255, 10, 20, 30, 0], 2, 1);
+        assert_eq!(img_a.pixels[0], Color32::from_rgb(255, 0, 0));
+        assert_eq!(img_a.pixels[1], Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn test_board_selection_rotation_and_removal() {
+        let mut board = Board::default();
+        board.add_shape(ShapeKind::Process, Pos2::new(0.0, 0.0));
+        board.add_shape(ShapeKind::Decision, Pos2::new(200.0, 0.0));
+        board.add_shape(ShapeKind::Database, Pos2::new(400.0, 0.0));
+        let ids: Vec<u64> = board.items.iter().map(|i| i.id).collect();
+        board.connect(ids[0], ids[1], "a".into());
+        board.connect(ids[1], ids[2], "b".into());
+        assert_eq!(board.links.len(), 2);
+
+        let orig_size = board.items[0].size;
+        board.rotate(ids[0], true);
+        assert_eq!(board.items[0].turns, 1);
+        assert_eq!(board.items[0].size, orig_size.yx());
+
+        // Multi-select removal removes items and all attached links in one pass.
+        board.selected.clear();
+        board.selected.insert(ids[0]);
+        board.selected.insert(ids[2]);
+        board.remove_selected();
+        assert_eq!(board.items.len(), 1);
+        assert_eq!(board.items[0].id, ids[1]);
+        assert!(board.links.is_empty());
+    }
+
+    #[test]
+    fn test_grid_wrapped_origin_matches_direct() {
+        for zoom in [0.1f32, 0.26, 1.0, 3.5] {
+            let mut board_spacing = 28.0f32;
+            while board_spacing * zoom < 7.0 {
+                board_spacing *= 4.0;
+            }
+            let spacing = board_spacing * zoom;
+            let period = spacing * 4.0;
+            for origin_x in [-123_456.7f32, -13.2, 0.0, 57.8, 98_765.4] {
+                let wrapped = origin_x.rem_euclid(period);
+                // Distance between origin_x and wrapped must be an integer multiple of 4 * spacing.
+                let k = (origin_x - wrapped) / period;
+                assert!((k - k.round()).abs() < 1e-3, "zoom={zoom}, origin_x={origin_x}, k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn bench_performance() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        grid::set_gpu_ready_for_test(true);
+
+        let mut board = make_populated_board(&ctx, 60, 60, 20);
+        let (ui_us, tess_us, verts, tris) = run_frames(&ctx, &mut board, 60, Vec2::new(1.5, 0.5));
+        println!("[BENCH] board_pan_zoom_1.0: total={:.1} us (ui={ui_us:.1}, tess={tess_us:.1}) | {verts} verts, {tris} tris", ui_us + tess_us);
+
+        let mut board = make_populated_board(&ctx, 60, 60, 20);
+        let (ui_us, tess_us, verts, tris) = run_frames(&ctx, &mut board, 60, Vec2::ZERO);
+        println!("[BENCH] board_idle_video_repaint_zoom_1.0: total={:.1} us (ui={ui_us:.1}, tess={tess_us:.1}) | {verts} verts, {tris} tris", ui_us + tess_us);
+
+        let mut board = make_populated_board(&ctx, 60, 60, 20);
+        board.zoom = 0.26;
+        let (ui_us, tess_us, verts, tris) = run_frames(&ctx, &mut board, 20, Vec2::new(1.0, 0.0));
+        println!("[BENCH] board_zoom_0.26: total={:.1} us (ui={ui_us:.1}, tess={tess_us:.1}) | {verts} verts, {tris} tris", ui_us + tess_us);
+
+        let mut board = Board::default();
+        let (ui1, tess1, v1, t1) = run_frames(&ctx, &mut board, 60, Vec2::new(1.0, 0.0));
+        println!("[BENCH] empty_board_zoom_1.0 (gpu grid): total={:.1} us (ui={ui1:.1}, tess={tess1:.1}) | {v1} verts, {t1} tris", ui1 + tess1);
+        board.zoom = 0.26;
+        let (ui2, tess2, v2, t2) = run_frames(&ctx, &mut board, 20, Vec2::new(1.0, 0.0));
+        println!("[BENCH] empty_board_zoom_0.26 (gpu grid): total={:.1} us (ui={ui2:.1}, tess={tess2:.1}) | {v2} verts, {t2} tris", ui2 + tess2);
+
+        // Pooled video frame acquire+wrap (300 frames @ 1080p = 3.11 MB)
+        let pool = yuv::FramePool::new([1920, 1080]);
+        let t0 = Instant::now();
+        for _ in 0..300 {
+            let buf = pool.acquire();
+            let f = pool.wrap([1920, 1080], buf, yuv::PixelFormat::Nv12, yuv::Color::default());
+            std::hint::black_box(&f);
+        }
+        let alloc_ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!("[BENCH] video_frame_pooled (300 x 1080p): {alloc_ms:.2} ms ({:.4} ms/frame)", alloc_ms / 300.0);
+
+        // Synthetic 4K RGB8 bilinear downscale benchmark
+        let raw4k = vec![128u8; 3840 * 2160 * 3];
+        let t0 = Instant::now();
+        let img = media::test_rgb8_to_color_image(raw4k, 3840, 2160);
+        let downscale_ms = t0.elapsed().as_secs_f64() * 1e3;
+        std::hint::black_box(&img);
+        println!("[BENCH] rgb8_downscale_4k_to_2k: {downscale_ms:.2} ms");
+    }
 }

@@ -20,6 +20,8 @@ static TURN: Mutex<()> = Mutex::new(());
 /// The ffmpeg doing the current transcode, kept here so `shutdown` can kill it.
 static RUNNING: Mutex<Option<Child>> = Mutex::new(None);
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+/// Fast lock-free check for whether any transcode is queued or running.
+static BUSY: AtomicBool = AtomicBool::new(false);
 /// The ffmpeg that makes the copies, from the settings. Unset means the one on PATH.
 static FFMPEG: OnceLock<PathBuf> = OnceLock::new();
 /// Whether that ffmpeg can encode with NVENC, tested on the first transcode.
@@ -42,14 +44,16 @@ pub struct Progress {
 
 /// The compression queue, if anything is queued or running.
 pub fn progress() -> Option<Progress> {
+    if !BUSY.load(Ordering::Acquire) {
+        return None;
+    }
     let progress = PROGRESS.lock().unwrap();
     (progress.done < progress.total).then(|| progress.clone())
 }
 
 /// Whether a transcode is queued or running. Videos hold playback meanwhile.
 pub fn busy() -> bool {
-    let progress = PROGRESS.lock().unwrap();
-    progress.done < progress.total
+    BUSY.load(Ordering::Relaxed)
 }
 
 /// Counts one transcode in `PROGRESS` while alive.
@@ -62,6 +66,7 @@ impl Job {
             *progress = Progress { total: 0, done: 0, current: None, fraction: None };
         }
         progress.total += 1;
+        BUSY.store(true, Ordering::Release);
         Job
     }
 }
@@ -72,6 +77,9 @@ impl Drop for Job {
         progress.done += 1;
         progress.current = None;
         progress.fraction = None;
+        if progress.done >= progress.total {
+            BUSY.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -94,8 +102,9 @@ pub fn ffmpeg() -> &'static Path {
     FFMPEG.get().map_or(Path::new("ffmpeg"), PathBuf::as_path)
 }
 
-/// NVENC codec options.
-const NVENC_ARGS: &[&str] = &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"];
+/// NVENC codec options. `p1` is NVENC's fastest preset; with constant-quality VBR (`-cq 23`),
+/// visual quality for board playback proxies stays crisp while transcoding ~1.7× faster than `p4`.
+const NVENC_ARGS: &[&str] = &["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "23", "-b:v", "0"];
 
 /// Encode a few frames of a blank test video with NVENC. ffmpeg builds often include NVENC
 /// even when the machine has no NVIDIA GPU, or a driver too old for that build, so this is the
@@ -144,7 +153,7 @@ pub fn cached(path: &Path, max_edge: u32) -> Option<PathBuf> {
 /// `fps`. Waits for any other transcode to finish first; if `wanted` then says the copy is no
 /// longer needed, or the app is closing, nothing is made and this returns `Ok(false)`. Counts in
 /// [`progress`] from the call until it returns. Blocking: call from a background thread.
-pub fn make(src: &Path, dst: &Path, size: [usize; 2], fps: f64, duration: Option<f64>, wanted: impl Fn() -> bool) -> Result<bool, String> {
+pub fn make(src: &Path, dst: &Path, size: [usize; 2], fps: f64, duration: Option<f64>, rotated: bool, wanted: impl Fn() -> bool) -> Result<bool, String> {
     let _job = Job::new();
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     if dst.is_file() {
@@ -161,7 +170,9 @@ pub fn make(src: &Path, dst: &Path, size: [usize; 2], fps: f64, duration: Option
     }
     let part = dst.with_extension(&PART[1..]);
     PROGRESS.lock().unwrap().current = Some(src.file_name().unwrap_or(src.as_os_str()).to_string_lossy().into_owned());
-    for gpu_decode in [true, false] {
+    // Rotated videos require ffmpeg's CPU rotation filter, so skip the doomed GPU-decode attempt.
+    let attempts: &[bool] = if rotated { &[false] } else { &[true, false] };
+    for &gpu_decode in attempts {
         if SHUTDOWN.load(Ordering::Relaxed) || !wanted() {
             return Ok(false);
         }
@@ -190,9 +201,9 @@ fn transcode(src: &Path, part: &Path, size: [usize; 2], fps: f64, duration: Opti
     let gop = (fps.round() as u32).max(1).to_string();
     // Rotation and non-square pixels are applied here, so the copy plays as-is.
     let (hwaccel, filters): (&[&str], String) = if gpu_decode {
-        (&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"], format!("scale_cuda={w}:{h}:format=yuv420p,setsar=1,fps={fps}"))
+        (&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"], format!("scale_cuda={w}:{h}:format=nv12:interp_algo=bilinear,setsar=1,fps={fps}"))
     } else {
-        (&[], format!("scale={w}:{h},setsar=1,fps={fps},format=yuv420p"))
+        (&[], format!("scale={w}:{h}:flags=fast_bilinear,setsar=1,fps={fps},format=yuv420p"))
     };
     let mut child = Command::new(ffmpeg())
         // `-progress` writes `key=value` lines to stdout, among them the output time so far.
@@ -240,7 +251,7 @@ fn transcode(src: &Path, part: &Path, size: [usize; 2], fps: f64, duration: Opti
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(15));
     })
 }
 

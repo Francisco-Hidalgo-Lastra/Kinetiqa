@@ -32,17 +32,28 @@ static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The ffmpegs writing clips, kept here so `shutdown` can kill them.
 static RUNNING: Mutex<Vec<(usize, Child)>> = Mutex::new(Vec::new());
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static HAS_EXPORTS: AtomicBool = AtomicBool::new(false);
+static HAS_ERRORS: AtomicBool = AtomicBool::new(false);
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// Saves running or recently finished, oldest first. Drops the ones finished over `SHOW_DONE` ago.
 pub fn exports() -> Vec<Export> {
+    if !HAS_EXPORTS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
     let mut exports = EXPORTS.lock().unwrap();
     exports.retain(|e| e.finished.is_none_or(|at| at.elapsed() < SHOW_DONE));
+    if exports.is_empty() {
+        HAS_EXPORTS.store(false, Ordering::Release);
+    }
     exports.clone()
 }
 
 /// Why saves failed since the last call.
 pub fn take_errors() -> Vec<String> {
+    if !HAS_ERRORS.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
     std::mem::take(&mut ERRORS.lock().unwrap())
 }
 
@@ -52,6 +63,7 @@ pub fn save(src: PathBuf, dst: PathBuf, start: f64, end: f64) {
     let name = dst.file_name().unwrap_or(dst.as_os_str()).to_string_lossy().into_owned();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     EXPORTS.lock().unwrap().push(Export { id, name: name.clone(), fraction: 0.0, finished: None });
+    HAS_EXPORTS.store(true, Ordering::Release);
     std::thread::spawn(move || {
         let result = run(id, &src, &dst, start, end, &name);
         let mut exports = EXPORTS.lock().unwrap();
@@ -63,8 +75,12 @@ pub fn save(src: PathBuf, dst: PathBuf, start: f64, end: f64) {
             }
             Err(e) => {
                 exports.retain(|x| x.id != id);
+                if exports.is_empty() {
+                    HAS_EXPORTS.store(false, Ordering::Release);
+                }
                 if !SHUTDOWN.load(Ordering::Relaxed) {
                     ERRORS.lock().unwrap().push(format!("Couldn't save {name}: {e}"));
+                    HAS_ERRORS.store(true, Ordering::Release);
                 }
             }
         }
@@ -174,7 +190,7 @@ fn encode(id: usize, src: &Path, part: &Path, start: f64, end: f64, gpu_decode: 
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(15));
     })
 }
 

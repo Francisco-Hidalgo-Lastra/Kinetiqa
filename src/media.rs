@@ -1,15 +1,14 @@
 //! Loading and playing board media: still images, animated GIFs and (via ffmpeg) videos.
 
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
+use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use image::{AnimationDecoder, DynamicImage};
 
 use crate::{proxy, yuv};
@@ -60,7 +59,7 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 pub enum Loaded {
     Still(ColorImage),
     /// Frames with their display duration in seconds.
-    Animated(Vec<(ColorImage, f64)>),
+    Animated(Vec<(Arc<ColorImage>, f64)>),
     Video { first: Arc<yuv::Frame>, player: VideoPlayer },
 }
 
@@ -74,13 +73,21 @@ impl Loaded {
     }
 
     pub fn upload(self, ctx: &egui::Context, name: &str) -> Media {
-        let load = |i: usize, image: ColorImage| ctx.load_texture(format!("{name}#{i}"), image, TextureOptions::LINEAR);
         match self {
-            Self::Still(image) => Media::Still(load(0, image)),
-            Self::Animated(frames) => {
-                let total = frames.iter().map(|(_, delay)| delay).sum();
-                let frames = frames.into_iter().enumerate().map(|(i, (image, delay))| (load(i, image), delay)).collect();
-                Media::Animated { frames, total }
+            Self::Still(image) => Media::Still(ctx.load_texture(format!("{name}#0"), image, TextureOptions::LINEAR)),
+            Self::Animated(raw_frames) => {
+                // Upload only frame 0 into a single streaming texture instead of allocating N GPU
+                // textures up front; subsequent frames swap into the same texture on advance.
+                let mut frames = Vec::with_capacity(raw_frames.len());
+                let mut ends = Vec::with_capacity(raw_frames.len());
+                let mut total = 0.0;
+                for (image, delay) in raw_frames {
+                    total += delay;
+                    frames.push(image);
+                    ends.push(total);
+                }
+                let texture = ctx.load_texture(format!("{name}#gif"), Arc::clone(&frames[0]), TextureOptions::LINEAR);
+                Media::Animated { texture, frames, ends, total, shown: 0 }
             }
             Self::Video { first, player } => Media::Video { id: NEXT_VIDEO_ID.fetch_add(1, Ordering::Relaxed), frame: first, player },
         }
@@ -89,8 +96,9 @@ impl Loaded {
 
 pub enum Media {
     Still(TextureHandle),
-    /// Frames with their display duration in seconds; `total` is the loop length.
-    Animated { frames: Vec<(TextureHandle, f64)>, total: f64 },
+    /// Streaming animated GIF: one GPU texture updated in-place as frames advance, with prefix-sum
+    /// end times for O(log N) lookup.
+    Animated { texture: TextureHandle, frames: Vec<Arc<ColorImage>>, ends: Vec<f64>, total: f64, shown: usize },
     /// The frame on screen, drawn by [`yuv`] under `id`.
     Video { id: u64, frame: Arc<yuv::Frame>, player: VideoPlayer },
 }
@@ -114,13 +122,26 @@ impl Media {
         }
     }
 
-    /// Take the newest video frame, if one arrived. Only called for visible items, so
-    /// off-screen videos don't cost texture uploads.
-    pub fn update(&mut self) {
-        if let Self::Video { frame, player, .. } = self
-            && let Some(latest) = player.state().latest.take()
-        {
-            *frame = latest;
+    /// Take the newest video frame or advance the animated GIF texture for time `now`. Only called
+    /// for visible items, so off-screen media costs no texture uploads.
+    pub fn update(&mut self, now: f64) {
+        match self {
+            Self::Still(_) => {}
+            Self::Video { frame, player, .. } => {
+                if let Some(latest) = player.take_latest() {
+                    *frame = latest;
+                }
+            }
+            Self::Animated { texture, frames, ends, total, shown } => {
+                if *total > 0.0 && !frames.is_empty() {
+                    let t = now.rem_euclid(*total);
+                    let idx = ends.partition_point(|&e| e <= t).min(frames.len() - 1);
+                    if idx != *shown {
+                        texture.set(Arc::clone(&frames[idx]), TextureOptions::LINEAR);
+                        *shown = idx;
+                    }
+                }
+            }
         }
     }
 
@@ -139,15 +160,13 @@ impl Media {
         Some(match self {
             Self::Video { .. } => return None,
             Self::Still(texture) => (texture.id(), None),
-            Self::Animated { frames, total } => {
-                let mut t = now.rem_euclid(*total);
-                for (texture, delay) in frames {
-                    if t < *delay {
-                        return Some((texture.id(), Some(delay - t)));
-                    }
-                    t -= delay;
+            Self::Animated { texture, ends, total, .. } => {
+                if *total <= 0.0 || ends.is_empty() {
+                    return Some((texture.id(), None));
                 }
-                (frames[frames.len() - 1].0.id(), Some(0.0))
+                let t = now.rem_euclid(*total);
+                let idx = ends.partition_point(|&e| e <= t).min(ends.len() - 1);
+                (texture.id(), Some((ends[idx] - t).max(0.0)))
             }
         })
     }
@@ -155,13 +174,92 @@ impl Media {
 
 static NEXT_VIDEO_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Bounded worker pool for background media decoding so opening a large board doesn't spawn dozens
+/// of competing threads or exceed GPU NVDEC session limits.
+pub struct LoaderPool {
+    queue: Arc<(Mutex<VecDeque<Box<dyn FnOnce() + Send>>>, Condvar)>,
+}
+
+impl LoaderPool {
+    pub fn global() -> &'static Self {
+        static POOL: OnceLock<LoaderPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let queue: Arc<(Mutex<VecDeque<Box<dyn FnOnce() + Send>>>, Condvar)> =
+                Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 6);
+            for _ in 0..workers {
+                let q = Arc::clone(&queue);
+                std::thread::spawn(move || {
+                    let (lock, wake) = &*q;
+                    loop {
+                        let job = {
+                            let mut pending = lock.lock().unwrap();
+                            while pending.is_empty() {
+                                pending = wake.wait(pending).unwrap();
+                            }
+                            pending.pop_front()
+                        };
+                        if let Some(job) = job {
+                            job();
+                        }
+                    }
+                });
+            }
+            LoaderPool { queue }
+        })
+    }
+
+    pub fn submit(&self, job: impl FnOnce() + Send + 'static) {
+        let (lock, wake) = &*self.queue;
+        lock.lock().unwrap().push_back(Box::new(job));
+        wake.notify_one();
+    }
+}
+
+/// Lock-free snapshots of frequently read player state so the UI thread never blocks on the
+/// player's mutex while painting status badges, controls, or checking for new frames.
+struct PlayerAtomics {
+    position_bits: AtomicU64,
+    paused: AtomicBool,
+    optimizing: AtomicBool,
+    waiting: AtomicBool,
+    failed: AtomicBool,
+    has_latest: AtomicBool,
+    visible: AtomicBool,
+}
+
+impl PlayerAtomics {
+    fn new(optimizing: bool, waiting: bool) -> Self {
+        Self {
+            position_bits: AtomicU64::new(0.0f64.to_bits()),
+            paused: AtomicBool::new(false),
+            optimizing: AtomicBool::new(optimizing),
+            waiting: AtomicBool::new(waiting),
+            failed: AtomicBool::new(false),
+            has_latest: AtomicBool::new(false),
+            visible: AtomicBool::new(true),
+        }
+    }
+
+    fn set_position(&self, secs: f64) {
+        self.position_bits.store(secs.to_bits(), Ordering::Relaxed);
+    }
+
+    fn position(&self) -> f64 {
+        f64::from_bits(self.position_bits.load(Ordering::Relaxed))
+    }
+}
+
+type SharedPlayer = (Mutex<PlayerState>, Condvar, PlayerAtomics);
+
 /// A looping, muted video that can be paused and seeked. Two threads per video: a reader keeps
 /// up to `VIDEO_QUEUE` frames decoded ahead (so ffmpeg's uneven per-frame cost doesn't show as
-/// stutter) and a pacer publishes them at the video's frame rate. Seeking restarts ffmpeg at the
-/// new position; looping switches to an ffmpeg started ahead of time. Dropping the player kills
-/// ffmpeg and ends both threads.
+/// stutter) and a pacer publishes them at the video's frame rate. Off-screen videos suspend decoding
+/// automatically via backpressure and resume instantaneously when visible again. Seeking restarts
+/// ffmpeg at the new position; looping switches to an ffmpeg started ahead of time. Dropping the
+/// player kills ffmpeg and ends both threads.
 pub struct VideoPlayer {
-    shared: Arc<(Mutex<PlayerState>, Condvar)>,
+    shared: Arc<SharedPlayer>,
     /// Length in seconds, if ffprobe knows it.
     duration: Option<f64>,
 }
@@ -222,28 +320,50 @@ impl VideoPlayer {
     }
 
     pub fn position(&self) -> f64 {
-        self.state().position
+        self.shared.2.position()
     }
 
     pub fn is_paused(&self) -> bool {
-        self.state().paused
+        self.shared.2.paused.load(Ordering::Relaxed)
     }
 
     pub fn is_optimizing(&self) -> bool {
-        self.state().optimizing
+        self.shared.2.optimizing.load(Ordering::Relaxed)
     }
 
     /// Playback is held until the compressed copy is ready.
     pub fn is_waiting(&self) -> bool {
-        self.state().waiting
+        self.shared.2.waiting.load(Ordering::Relaxed)
     }
 
     /// The compressed copy couldn't be made, so the video doesn't play.
     pub fn is_failed(&self) -> bool {
-        self.state().failed
+        self.shared.2.failed.load(Ordering::Relaxed)
+    }
+
+    /// Mark whether this video is currently visible in the viewport. Off-screen videos suspend
+    /// pacing (letting ffmpeg sleep via pipe backpressure) and resume immediately when visible.
+    pub fn set_visible(&self, visible: bool) {
+        let was = self.shared.2.visible.swap(visible, Ordering::AcqRel);
+        if !was && visible {
+            // Lock briefly so the pacer can't miss the wakeup between checking `visible` and
+            // sleeping on the condvar.
+            let _guard = self.shared.0.lock().unwrap();
+            self.shared.1.notify_all();
+        }
+    }
+
+    fn take_latest(&self) -> Option<Arc<yuv::Frame>> {
+        if !self.shared.2.has_latest.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut state = self.state();
+        self.shared.2.has_latest.store(false, Ordering::Release);
+        state.latest.take()
     }
 
     pub fn set_paused(&self, paused: bool) {
+        self.shared.2.paused.store(paused, Ordering::Release);
         self.state().paused = paused;
         self.shared.1.notify_all();
     }
@@ -277,11 +397,12 @@ impl VideoPlayer {
 }
 
 /// Make the reader restart ffmpeg at `secs`, dropping frames decoded for the old position.
-fn seek(shared: &(Mutex<PlayerState>, Condvar), secs: f64) {
+fn seek(shared: &SharedPlayer, secs: f64) {
     let mut state = shared.0.lock().unwrap();
     state.generation += 1;
     state.seek_to = secs;
     state.position = secs;
+    shared.2.set_position(secs);
     state.queue.clear();
     drop(state);
     shared.1.notify_all();
@@ -294,7 +415,7 @@ impl Drop for VideoPlayer {
 }
 
 /// End the reader and pacer threads and kill their ffmpegs. The last frame shown stays.
-fn halt(shared: &(Mutex<PlayerState>, Condvar)) {
+fn halt(shared: &SharedPlayer) {
     let mut state = shared.0.lock().unwrap();
     state.stop = true;
     for mut child in [state.child.take(), state.spare.take()].into_iter().flatten() {
@@ -319,8 +440,9 @@ pub fn decode(path: &Path, ctx: &egui::Context, video: VideoOptions) -> Result<L
 }
 
 fn decode_still(path: &Path) -> Result<Loaded, String> {
-    let img = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
+    // Reading the whole file in one go avoids many small BufReader syscalls.
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let img = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .decode()
@@ -329,34 +451,241 @@ fn decode_still(path: &Path) -> Result<Loaded, String> {
 }
 
 fn decode_gif(path: &Path) -> Result<Loaded, String> {
-    let file = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
-    let decoder = image::codecs::gif::GifDecoder::new(file).map_err(|e| e.to_string())?;
-    let mut frames: Vec<(ColorImage, f64)> = decoder
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let mut frames: Vec<(Arc<ColorImage>, f64)> = decoder
         .into_frames()
         .map(|frame| {
             let frame = frame.map_err(|e| e.to_string())?;
             let (num, den) = frame.delay().numer_denom_ms();
             let delay = num as f64 / den.max(1) as f64 / 1000.0;
             let delay = if delay <= MIN_GIF_DELAY { DEFAULT_GIF_DELAY } else { delay };
-            Ok((to_color_image(DynamicImage::ImageRgba8(frame.into_buffer())), delay))
+            let buf = frame.into_buffer();
+            let (w, h) = (buf.width(), buf.height());
+            let image = rgba8_to_color_image(buf.into_raw(), w, h);
+            Ok((Arc::new(image), delay))
         })
         .collect::<Result<_, String>>()?;
     match frames.len() {
         0 => Err("GIF has no frames".into()),
-        1 => Ok(Loaded::Still(frames.pop().unwrap().0)),
+        1 => {
+            let first = frames.pop().unwrap().0;
+            let image = Arc::try_unwrap(first).unwrap_or_else(|arc| (*arc).clone());
+            Ok(Loaded::Still(image))
+        }
         _ => Ok(Loaded::Animated(frames)),
     }
 }
 
+/// Convert a decoded [`DynamicImage`] to an egui [`ColorImage`], downscaling to at most
+/// `MAX_TEXTURE_EDGE` in a single pass without redundant RGB→RGBA clones or unnecessary alpha
+/// premultiplication on opaque images.
 fn to_color_image(img: DynamicImage) -> ColorImage {
-    let img = if img.width() > MAX_TEXTURE_EDGE || img.height() > MAX_TEXTURE_EDGE {
-        img.thumbnail(MAX_TEXTURE_EDGE, MAX_TEXTURE_EDGE)
+    match img {
+        DynamicImage::ImageRgb8(rgb) => {
+            let (w, h) = (rgb.width(), rgb.height());
+            rgb8_to_color_image(rgb.into_raw(), w, h)
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            let (w, h) = (rgba.width(), rgba.height());
+            rgba8_to_color_image(rgba.into_raw(), w, h)
+        }
+        other if !other.color().has_alpha() => {
+            let rgb = other.into_rgb8();
+            let (w, h) = (rgb.width(), rgb.height());
+            rgb8_to_color_image(rgb.into_raw(), w, h)
+        }
+        other => {
+            let rgba = other.into_rgba8();
+            let (w, h) = (rgba.width(), rgba.height());
+            rgba8_to_color_image(rgba.into_raw(), w, h)
+        }
+    }
+}
+
+fn target_dims(w: u32, h: u32) -> (usize, usize) {
+    let ratio = MAX_TEXTURE_EDGE as f64 / w.max(h) as f64;
+    let nw = ((w as f64 * ratio).round() as usize).max(1);
+    let nh = ((h as f64 * ratio).round() as usize).max(1);
+    (nw, nh)
+}
+
+/// Precomputed horizontal bilinear tap: `(byte_offset_0, byte_offset_1, weight_1_in_0_to_256)`.
+fn build_x_lut(src_w: usize, dst_w: usize, channels: usize) -> Vec<(usize, usize, u32)> {
+    let mut lut = Vec::with_capacity(dst_w);
+    let max_x = src_w - 1;
+    let scale = src_w as f64 / dst_w as f64;
+    for dx in 0..dst_w {
+        let sx = ((dx as f64 + 0.5) * scale - 0.5).clamp(0.0, max_x as f64);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(max_x);
+        let wx = ((sx - x0 as f64) * 256.0 + 0.5) as u32;
+        lut.push((x0 * channels, x1 * channels, wx));
+    }
+    lut
+}
+
+#[cfg(test)]
+pub fn test_rgb8_to_color_image(raw: Vec<u8>, w: u32, h: u32) -> ColorImage {
+    rgb8_to_color_image(raw, w, h)
+}
+
+#[cfg(test)]
+pub fn test_rgba8_to_color_image(raw: Vec<u8>, w: u32, h: u32) -> ColorImage {
+    rgba8_to_color_image(raw, w, h)
+}
+
+fn rgb8_to_color_image(raw: Vec<u8>, w: u32, h: u32) -> ColorImage {
+    let (sw, sh) = (w as usize, h as usize);
+    if w <= MAX_TEXTURE_EDGE && h <= MAX_TEXTURE_EDGE {
+        return ColorImage::from_rgb([sw, sh], &raw);
+    }
+    let (dw, dh) = target_dims(w, h);
+    let mut pixels = vec![Color32::BLACK; dw * dh];
+    let stride = sw * 3;
+    if dw * 2 >= sw && dh * 2 >= sh {
+        // Fast fixed-point bilinear downscale directly from RGB8 -> Color32 (single pass).
+        let x_lut = build_x_lut(sw, dw, 3);
+        let max_y = sh - 1;
+        let y_scale = sh as f64 / dh as f64;
+        for (dy, out_row) in pixels.chunks_exact_mut(dw).enumerate() {
+            let sy = ((dy as f64 + 0.5) * y_scale - 0.5).clamp(0.0, max_y as f64);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(max_y);
+            let wy = ((sy - y0 as f64) * 256.0 + 0.5) as u32;
+            let wy0 = 256 - wy;
+            let row0 = &raw[y0 * stride..(y0 + 1) * stride];
+            let row1 = &raw[y1 * stride..(y1 + 1) * stride];
+            for (dst, &(o0, o1, wx)) in out_row.iter_mut().zip(&x_lut) {
+                let wx0 = 256 - wx;
+                let w00 = wx0 * wy0;
+                let w10 = wx * wy0;
+                let w01 = wx0 * wy;
+                let w11 = wx * wy;
+                let p00 = &row0[o0..o0 + 3];
+                let p10 = &row0[o1..o1 + 3];
+                let p01 = &row1[o0..o0 + 3];
+                let p11 = &row1[o1..o1 + 3];
+                let r = (p00[0] as u32 * w00 + p10[0] as u32 * w10 + p01[0] as u32 * w01 + p11[0] as u32 * w11 + 32768) >> 16;
+                let g = (p00[1] as u32 * w00 + p10[1] as u32 * w10 + p01[1] as u32 * w01 + p11[1] as u32 * w11 + 32768) >> 16;
+                let b = (p00[2] as u32 * w00 + p10[2] as u32 * w10 + p01[2] as u32 * w01 + p11[2] as u32 * w11 + 32768) >> 16;
+                *dst = Color32::from_rgb(r as u8, g as u8, b as u8);
+            }
+        }
     } else {
-        img
-    };
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    ColorImage::from_rgba_unmultiplied(size, rgba.as_flat_samples().as_slice())
+        // Box-area average for >2× downscales to avoid aliasing.
+        let x_spans: Vec<(usize, usize)> = (0..dw)
+            .map(|dx| {
+                let x0 = dx * sw / dw;
+                let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
+                (x0, x1)
+            })
+            .collect();
+        for (dy, out_row) in pixels.chunks_exact_mut(dw).enumerate() {
+            let y0 = dy * sh / dh;
+            let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
+            for (dst, &(x0, x1)) in out_row.iter_mut().zip(&x_spans) {
+                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                for y in y0..y1 {
+                    let row = &raw[y * stride + x0 * 3..y * stride + x1 * 3];
+                    for px in row.chunks_exact(3) {
+                        r += px[0] as u32;
+                        g += px[1] as u32;
+                        b += px[2] as u32;
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                let half = n / 2;
+                *dst = Color32::from_rgb(((r + half) / n) as u8, ((g + half) / n) as u8, ((b + half) / n) as u8);
+            }
+        }
+    }
+    ColorImage { size: [dw, dh], source_size: egui::Vec2::new(dw as f32, dh as f32), pixels }
+}
+
+#[inline]
+fn premultiply_pixel(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    if a == 255 {
+        Color32::from_rgba_premultiplied(r, g, b, 255)
+    } else if a == 0 {
+        Color32::TRANSPARENT
+    } else {
+        Color32::from_rgba_unmultiplied(r, g, b, a)
+    }
+}
+
+fn rgba8_to_color_image(raw: Vec<u8>, w: u32, h: u32) -> ColorImage {
+    let (sw, sh) = (w as usize, h as usize);
+    if w <= MAX_TEXTURE_EDGE && h <= MAX_TEXTURE_EDGE {
+        let pixels = raw.chunks_exact(4).map(|p| premultiply_pixel(p[0], p[1], p[2], p[3])).collect();
+        return ColorImage { size: [sw, sh], source_size: egui::Vec2::new(sw as f32, sh as f32), pixels };
+    }
+    let (dw, dh) = target_dims(w, h);
+    let mut pixels = vec![Color32::TRANSPARENT; dw * dh];
+    let stride = sw * 4;
+    if dw * 2 >= sw && dh * 2 >= sh {
+        let x_lut = build_x_lut(sw, dw, 4);
+        let max_y = sh - 1;
+        let y_scale = sh as f64 / dh as f64;
+        for (dy, out_row) in pixels.chunks_exact_mut(dw).enumerate() {
+            let sy = ((dy as f64 + 0.5) * y_scale - 0.5).clamp(0.0, max_y as f64);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(max_y);
+            let wy = ((sy - y0 as f64) * 256.0 + 0.5) as u32;
+            let wy0 = 256 - wy;
+            let row0 = &raw[y0 * stride..(y0 + 1) * stride];
+            let row1 = &raw[y1 * stride..(y1 + 1) * stride];
+            for (dst, &(o0, o1, wx)) in out_row.iter_mut().zip(&x_lut) {
+                let wx0 = 256 - wx;
+                let w00 = wx0 * wy0;
+                let w10 = wx * wy0;
+                let w01 = wx0 * wy;
+                let w11 = wx * wy;
+                let p00 = &row0[o0..o0 + 4];
+                let p10 = &row0[o1..o1 + 4];
+                let p01 = &row1[o0..o0 + 4];
+                let p11 = &row1[o1..o1 + 4];
+                let r = (p00[0] as u32 * w00 + p10[0] as u32 * w10 + p01[0] as u32 * w01 + p11[0] as u32 * w11 + 32768) >> 16;
+                let g = (p00[1] as u32 * w00 + p10[1] as u32 * w10 + p01[1] as u32 * w01 + p11[1] as u32 * w11 + 32768) >> 16;
+                let b = (p00[2] as u32 * w00 + p10[2] as u32 * w10 + p01[2] as u32 * w01 + p11[2] as u32 * w11 + 32768) >> 16;
+                let a = (p00[3] as u32 * w00 + p10[3] as u32 * w10 + p01[3] as u32 * w01 + p11[3] as u32 * w11 + 32768) >> 16;
+                *dst = premultiply_pixel(r as u8, g as u8, b as u8, a as u8);
+            }
+        }
+    } else {
+        let x_spans: Vec<(usize, usize)> = (0..dw)
+            .map(|dx| {
+                let x0 = dx * sw / dw;
+                let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
+                (x0, x1)
+            })
+            .collect();
+        for (dy, out_row) in pixels.chunks_exact_mut(dw).enumerate() {
+            let y0 = dy * sh / dh;
+            let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
+            for (dst, &(x0, x1)) in out_row.iter_mut().zip(&x_spans) {
+                let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+                for y in y0..y1 {
+                    let row = &raw[y * stride + x0 * 4..y * stride + x1 * 4];
+                    for px in row.chunks_exact(4) {
+                        r += px[0] as u32;
+                        g += px[1] as u32;
+                        b += px[2] as u32;
+                        a += px[3] as u32;
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                let half = n / 2;
+                *dst = premultiply_pixel(
+                    ((r + half) / n) as u8,
+                    ((g + half) / n) as u8,
+                    ((b + half) / n) as u8,
+                    ((a + half) / n) as u8,
+                );
+            }
+        }
+    }
+    ColorImage { size: [dw, dh], source_size: egui::Vec2::new(dw as f32, dh as f32), pixels }
 }
 
 fn ffmpeg_error(tool: &str, e: std::io::Error) -> String {
@@ -367,17 +696,39 @@ fn ffmpeg_error(tool: &str, e: std::io::Error) -> String {
     }
 }
 
+/// Enlarge the stdout pipe buffer on Linux (from default 64 KB up to 1 MB) to cut `read`/`write`
+/// syscalls and context switches between ffmpeg and Kinetiqa by up to 16× per frame.
+#[cfg(target_os = "linux")]
+fn enlarge_pipe(stdout: &ChildStdout) {
+    use std::os::fd::AsRawFd;
+    const F_SETPIPE_SZ: i32 = 1031;
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    unsafe {
+        let _ = fcntl(stdout.as_raw_fd(), F_SETPIPE_SZ, 1024 * 1024i32);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enlarge_pipe(_stdout: &ChildStdout) {}
+
 /// What `probe` learns about a video.
 struct VideoInfo {
-    /// Display size, with rotation metadata applied.
+    /// Display size, with SAR and rotation metadata applied.
     width: u32,
     height: u32,
+    /// Raw coded stream dimensions before SAR/rotation.
+    coded_width: u32,
+    coded_height: u32,
+    /// True when the coded stream is 8-bit 4:2:0 (NVDEC outputs NV12 directly without `scale_cuda`).
+    is_8bit_420: bool,
     duration: Option<f64>,
     /// Frames per second to decode at: the source's rate, capped at `MAX_VIDEO_FPS`.
     fps: f64,
     /// Has rotation metadata. ffmpeg rotates with a CPU filter, which can't take GPU frames.
     rotated: bool,
-    /// YUV-to-RGB conversion the decoded frames need, when decoded on the GPU.
+    /// YUV-to-RGB conversion the decoded frames need.
     color: yuv::Color,
 }
 
@@ -399,6 +750,7 @@ fn probe(path: &Path) -> Result<VideoInfo, String> {
     let (Some(w), Some(h)) = (field("width"), field("height")) else {
         return Err("no video stream found".into());
     };
+    let (coded_width, coded_height) = (w as u32, h as u32);
     // MPEG-2 (DVD, broadcast) often stores non-square pixels, e.g. 720x480 at 32:27 for 16:9.
     // Stretch the width so the board shows the intended display aspect ratio.
     let sar = raw("sample_aspect_ratio")
@@ -425,16 +777,19 @@ fn probe(path: &Path) -> Result<VideoInfo, String> {
         Some("bt709") => false,
         _ => h < 720.0,
     };
-    let full_range = raw("color_range") == Some("pc") || raw("pix_fmt").is_some_and(|f| f.starts_with("yuvj"));
+    let pix_fmt = raw("pix_fmt");
+    let is_8bit_420 = matches!(pix_fmt, Some("yuv420p" | "yuvj420p" | "nv12"));
+    let full_range = raw("color_range") == Some("pc") || pix_fmt.is_some_and(|f| f.starts_with("yuvj"));
     let color = yuv::Color { bt601, full_range };
-    Ok(VideoInfo { width, height, duration, fps, rotated: rotation.is_some(), color })
+    Ok(VideoInfo { width, height, coded_width, coded_height, is_8bit_420, duration, fps, rotated: rotation.is_some(), color })
 }
 
-/// How a spawned ffmpeg decodes: which file, whether on the GPU, and the colour of its frames.
+/// How a spawned ffmpeg decodes: which file, whether on the GPU, pixel layout, and frame colour.
 #[derive(Clone, Copy)]
 struct Run {
     proxy: bool,
     gpu: bool,
+    format: yuv::PixelFormat,
     color: yuv::Color,
 }
 
@@ -445,44 +800,56 @@ struct Decoder {
     /// making it. Ignored if the file has gone (cache cleared), so playback falls back to `path`.
     proxy: Arc<Mutex<Option<PathBuf>>>,
     size: [usize; 2],
+    /// Coded dimensions of `path`; when equal to `size` (or playing a proxy), scaling is skipped.
+    coded_size: [usize; 2],
+    is_8bit_420: bool,
+    rotated: bool,
     fps: f64,
     duration: Option<f64>,
     /// Whether to try decoding the original (0) and the copy (1) on the GPU. Cleared when a GPU
     /// run fails, so later runs of that file decode on the CPU.
     gpu: [AtomicBool; 2],
-    /// Colour of the original's frames when decoded on the GPU, and of the copy's (probed when
-    /// first played).
+    /// Colour of the original's frames, and of the copy's (probed when first played).
     color: yuv::Color,
     proxy_color: OnceLock<yuv::Color>,
+    pool: yuv::FramePool,
 }
 
 impl Decoder {
-    /// Spawn ffmpeg streaming raw YUV 4:2:0 frames from `start` seconds to the end. No `-re`:
-    /// the player thread does the pacing, which is what lets it pause (ffmpeg just blocks on the
-    /// full pipe). The `fps` filter makes the output constant-rate, so frame N is at N / fps. It
-    /// runs after scaling so frames it duplicates (variable-rate sources) aren't scaled twice.
+    /// Spawn ffmpeg streaming raw 4:2:0 frames from `start` seconds to the end.
     ///
-    /// On the GPU, NVDEC decodes and `scale_cuda` scales, and only the scaled frames are copied
-    /// back. On the CPU, ffmpeg also converts the colour to limited-range BT.709, so the shader
-    /// needs no per-file settings for those frames.
-    fn spawn(&self, start: f64) -> Result<(Child, ChildStdout, Run), String> {
+    /// GPU decoding streams NV12 natively (skipping `scale_cuda` when the coded stream or proxy is
+    /// already at target dimensions and 8-bit 4:2:0). CPU decoding streams YUV420p natively and
+    /// skips `scale` completely when dimensions already match, letting the GPU shader handle color
+    /// matrix and range conversion for free.
+    fn spawn(&self, start: f64, one_frame: bool) -> Result<(Child, ChildStdout, Run), String> {
         let [w, h] = self.size;
         let proxy = self.proxy.lock().unwrap().clone().filter(|p| p.is_file());
         let input = proxy.as_ref().unwrap_or(&self.path);
         let is_proxy = proxy.is_some();
         let gpu = self.gpu[usize::from(is_proxy)].load(Ordering::Relaxed);
-        let color = if !gpu {
-            yuv::Color::default()
-        } else if is_proxy {
+        let color = if is_proxy {
             *self.proxy_color.get_or_init(|| probe(input).map_or(self.color, |info| info.color))
         } else {
             self.color
         };
         let fps = self.fps;
-        let filters = if gpu {
-            format!("scale_cuda={w}:{h}:format=yuv420p,hwdownload,format=yuv420p,fps={fps}")
+        let same_size = is_proxy || (self.coded_size == self.size && !self.rotated);
+        let (format, pix_fmt, filters) = if gpu {
+            let needs_gpu_scale = !same_size || (!is_proxy && !self.is_8bit_420);
+            let vf = if needs_gpu_scale {
+                format!("scale_cuda={w}:{h}:format=nv12:interp_algo=bilinear,hwdownload,format=nv12,fps={fps}")
+            } else {
+                format!("hwdownload,format=nv12,fps={fps}")
+            };
+            (yuv::PixelFormat::Nv12, "nv12", vf)
         } else {
-            format!("scale={w}:{h}:out_color_matrix=bt709:out_range=tv,fps={fps}")
+            let vf = if same_size {
+                format!("fps={fps}")
+            } else {
+                format!("scale={w}:{h}:flags=fast_bilinear,fps={fps}")
+            };
+            (yuv::PixelFormat::Yuv420p, "yuv420p", vf)
         };
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -492,11 +859,12 @@ impl Decoder {
         if start > 0.0 {
             cmd.args(["-ss", &format!("{start:.3}")]);
         }
+        cmd.arg("-i").arg(input).args(["-an", "-sn", "-dn", "-vf", &filters]);
+        if one_frame {
+            cmd.args(["-frames:v", "1"]);
+        }
         let mut child = cmd
-            .arg("-i")
-            .arg(input)
-            .args(["-an", "-sn", "-dn", "-vf", &filters])
-            .args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"])
+            .args(["-pix_fmt", pix_fmt, "-f", "rawvideo", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             // Not piped: an unread stderr pipe could fill up and stall ffmpeg.
@@ -504,7 +872,8 @@ impl Decoder {
             .spawn()
             .map_err(|e| ffmpeg_error("ffmpeg", e))?;
         let stdout = child.stdout.take().expect("stdout is piped");
-        Ok((child, stdout, Run { proxy: is_proxy, gpu, color }))
+        enlarge_pipe(&stdout);
+        Ok((child, stdout, Run { proxy: is_proxy, gpu, format, color }))
     }
 
     /// A GPU `run` produced no frames: decode that file on the CPU from now on. E.g. a codec
@@ -516,8 +885,8 @@ impl Decoder {
         run.gpu
     }
 
-    fn frame(&self, buf: &[u8], run: Run) -> yuv::Frame {
-        yuv::Frame { size: self.size, data: buf.to_vec(), color: run.color }
+    fn wrap_frame(&self, data: Vec<u8>, run: Run) -> yuv::Frame {
+        self.pool.wrap(self.size, data, run.format, run.color)
     }
 }
 
@@ -532,21 +901,29 @@ fn open_video(path: &Path, ctx: &egui::Context, options: VideoOptions) -> Result
     let cached = proxy::cached(path, max_edge);
     // Videos within the size play directly; bigger ones get a copy made unless one exists.
     let make_copy = if cached.is_none() && scale < 1.0 { proxy::target(path, max_edge) } else { None };
+    let size = [even(info.width), even(info.height)];
+    let pool = yuv::FramePool::new(size);
     let decoder = Decoder {
         path: path.to_path_buf(),
         proxy: Arc::new(Mutex::new(cached)),
-        size: [even(info.width), even(info.height)],
+        size,
+        coded_size: [info.coded_width as usize, info.coded_height as usize],
+        is_8bit_420: info.is_8bit_420,
+        rotated: info.rotated,
         fps: info.fps,
         duration: info.duration,
         gpu: [AtomicBool::new(!info.rotated), AtomicBool::new(true)],
         color: info.color,
         proxy_color: OnceLock::new(),
+        pool,
     };
 
+    // Waiting for the copy: the first frame is all the original is decoded for.
+    let wait = make_copy.is_some();
     // Read the first frame here so a broken file fails the load instead of showing nothing.
-    let mut buf = vec![0u8; yuv::Frame::bytes(decoder.size)];
+    let mut buf = decoder.pool.acquire();
     let (mut child, stdout, run) = loop {
-        let (mut child, mut stdout, run) = decoder.spawn(0.0)?;
+        let (mut child, mut stdout, run) = decoder.spawn(0.0, wait)?;
         if stdout.read_exact(&mut buf).is_ok() {
             break (child, stdout, run);
         }
@@ -556,9 +933,7 @@ fn open_video(path: &Path, ctx: &egui::Context, options: VideoOptions) -> Result
             return Err("ffmpeg couldn't decode the video".into());
         }
     };
-    let first = Arc::new(decoder.frame(&buf, run));
-    // Waiting for the copy: the first frame is all the original is decoded for.
-    let wait = make_copy.is_some();
+    let first = Arc::new(decoder.wrap_frame(buf, run));
     let child = if wait {
         let _ = child.kill();
         let _ = child.wait();
@@ -582,16 +957,18 @@ fn open_video(path: &Path, ctx: &egui::Context, options: VideoOptions) -> Result
         waiting: wait,
         failed: false,
     };
-    let shared = Arc::new((Mutex::new(state), Condvar::new()));
+    let atomics = PlayerAtomics::new(make_copy.is_some(), wait);
+    let shared = Arc::new((Mutex::new(state), Condvar::new(), atomics));
     let fps = decoder.fps;
     if let Some(dst) = make_copy {
-        let (src, size, duration, proxy) = (decoder.path.clone(), decoder.size, decoder.duration, Arc::clone(&decoder.proxy));
+        let (src, size, duration, rotated, proxy) =
+            (decoder.path.clone(), decoder.size, decoder.duration, decoder.rotated, Arc::clone(&decoder.proxy));
         let player = Arc::downgrade(&shared);
-        std::thread::spawn(move || make_proxy(&src, &dst, size, fps, duration, &proxy, &player));
+        std::thread::spawn(move || make_proxy(&src, &dst, size, fps, duration, rotated, &proxy, &player));
     }
     let reader_shared = Arc::clone(&shared);
     let segment = (!wait).then_some(Segment { stdout, start: 0.0, read: 1, run });
-    std::thread::spawn(move || read_frames(&reader_shared, &decoder, segment, buf));
+    std::thread::spawn(move || read_frames(&reader_shared, &decoder, segment));
     let pacer_shared = Arc::clone(&shared);
     let ctx = ctx.clone();
     std::thread::spawn(move || pace(&pacer_shared, fps, &ctx));
@@ -608,10 +985,11 @@ fn make_proxy(
     size: [usize; 2],
     fps: f64,
     duration: Option<f64>,
+    rotated: bool,
     proxy: &Mutex<Option<PathBuf>>,
-    player: &Weak<(Mutex<PlayerState>, Condvar)>,
+    player: &Weak<SharedPlayer>,
 ) {
-    let made = proxy::make(src, dst, size, fps, duration, || player.strong_count() > 0);
+    let made = proxy::make(src, dst, size, fps, duration, rotated, || player.strong_count() > 0);
     if let Err(e) = &made {
         eprintln!("Couldn't compress {}: {e}", src.display());
     }
@@ -621,6 +999,8 @@ fn make_proxy(
             let mut state = shared.0.lock().unwrap();
             state.optimizing = false;
             state.failed = true;
+            shared.2.optimizing.store(false, Ordering::Release);
+            shared.2.failed.store(true, Ordering::Release);
         }
         halt(&shared);
         return;
@@ -631,6 +1011,8 @@ fn make_proxy(
     let (position, was_waiting) = {
         let mut state = shared.0.lock().unwrap();
         state.optimizing = false;
+        shared.2.optimizing.store(false, Ordering::Release);
+        shared.2.waiting.store(false, Ordering::Release);
         (state.position, std::mem::take(&mut state.waiting))
     };
     if was_waiting {
@@ -658,13 +1040,14 @@ struct LoopCache {
     replaying: bool,
 }
 
-/// Reader thread: decodes frames into the queue, handling seeks and loops. Near the end of the
-/// video or loop range it starts the next ffmpeg (at the loop start) ahead of time, so looping
-/// doesn't stall on ffmpeg's startup and seek. A loop range that fits in `LOOP_CACHE_BYTES` is
-/// recorded during one full pass and replayed from memory afterwards. Without a `segment`,
-/// playback is waiting for the compressed copy and starts once `PlayerState::waiting` clears.
-fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, segment: Option<Segment>, mut buf: Vec<u8>) {
-    let (lock, wake) = shared;
+/// Reader thread: decodes frames directly into pooled buffers (zero copy) and pushes them into the
+/// queue, handling seeks and loops. Near the end of the video or loop range it starts the next
+/// ffmpeg (at the loop start) ahead of time, so looping doesn't stall on ffmpeg's startup and seek.
+/// A loop range that fits in `LOOP_CACHE_BYTES` is recorded during one full pass and replayed from
+/// memory afterwards. Without a `segment`, playback is waiting for the compressed copy and starts
+/// once `PlayerState::waiting` clears.
+fn read_frames(shared: &SharedPlayer, decoder: &Decoder, segment: Option<Segment>) {
+    let (lock, wake, _) = shared;
     let frame_secs = 1.0 / decoder.fps;
     let frame_bytes = yuv::Frame::bytes(decoder.size);
     let mut segment = segment;
@@ -675,6 +1058,8 @@ fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, segmen
     // Index of the next frame to replay from `cache`.
     let mut replay = 0;
     let mut cue = Cue::Next;
+    // Keeps a buffer alive across EOF/retry so we don't discard and reallocate it.
+    let mut scratch_buf: Option<Vec<u8>> = None;
 
     let kill = |child: Option<Child>| {
         if let Some(mut child) = child {
@@ -693,7 +1078,7 @@ fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, segmen
         Some(())
     };
     let start = |at: f64| -> Option<Segment> {
-        let (child, stdout, run) = decoder.spawn(at).ok()?;
+        let (child, stdout, run) = decoder.spawn(at, false).ok()?;
         install(Some(child))?;
         Some(Segment { stdout, start: at, read: 0, run })
     };
@@ -772,70 +1157,73 @@ fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, segmen
             let Some(seg) = segment.as_mut() else { return };
             let time = seg.start + seg.read as f64 * frame_secs;
             let at_end = range.is_some_and(|(_, b)| time >= b);
+            let mut buf = scratch_buf.take().unwrap_or_else(|| decoder.pool.acquire());
             if !at_end && seg.stdout.read_exact(&mut buf).is_ok() {
                 seg.read += 1;
+                let frame = Arc::new(decoder.wrap_frame(buf, seg.run));
                 // Recording the range: this run started at its start and nothing was missed.
                 if let Some((a, _)) = cache.range
                     && seg.start == a
                     && cache.frames.len() as u64 + 1 == seg.read
                 {
-                    cache.frames.push(Arc::new(decoder.frame(&buf, seg.run)));
-                    (Arc::clone(cache.frames.last().unwrap()), time)
-                } else {
-                    (Arc::new(decoder.frame(&buf, seg.run)), time)
+                    cache.frames.push(Arc::clone(&frame));
                 }
-            } else if !at_end && seg.read == 0 {
-                // A fresh ffmpeg produced nothing. If it was decoding on the GPU and failed,
-                // retry on the CPU.
-                let at = seg.start;
-                if seg.run.gpu && errored() && decoder.gpu_failed(seg.run) {
-                    let Some(new) = start(at) else { return };
-                    segment = Some(new);
-                    continue;
-                }
-                // Otherwise it seeked (or the loop starts) past the last frame. Start over, or
-                // give up rather than respawn it in a tight loop.
-                if seg.start == 0.0 {
-                    return;
-                }
-                let Some(new) = start(0.0) else { return };
-                segment = Some(new);
-                continue;
+                (frame, time)
             } else {
-                // End of the loop range or the video (or ffmpeg killed by `Drop`, which `install`
-                // notices). If the whole range was recorded, replay it; otherwise continue
-                // from the loop start, with the spare if it's ready.
-                if cue != Cue::Seek {
-                    cue = Cue::Jump;
-                }
-                let recorded = cache.range.is_some_and(|(a, _)| seg.start == a && cache.frames.len() as u64 == seg.read);
-                if recorded && !cache.frames.is_empty() {
-                    cache.replaying = true;
-                    replay = 0;
-                    segment = None;
-                    if install(None).is_none() {
+                scratch_buf = Some(buf);
+                if !at_end && seg.read == 0 {
+                    // A fresh ffmpeg produced nothing. If it was decoding on the GPU and failed,
+                    // retry on the CPU.
+                    let at = seg.start;
+                    if seg.run.gpu && errored() && decoder.gpu_failed(seg.run) {
+                        let Some(new) = start(at) else { return };
+                        segment = Some(new);
+                        continue;
+                    }
+                    // Otherwise it seeked (or the loop starts) past the last frame. Start over, or
+                    // give up rather than respawn it in a tight loop.
+                    if seg.start == 0.0 {
                         return;
                     }
+                    let Some(new) = start(0.0) else { return };
+                    segment = Some(new);
+                    continue;
+                } else {
+                    // End of the loop range or the video (or ffmpeg killed by `Drop`, which `install`
+                    // notices). If the whole range was recorded, replay it; otherwise continue
+                    // from the loop start, with the spare if it's ready.
+                    if cue != Cue::Seek {
+                        cue = Cue::Jump;
+                    }
+                    let recorded = cache.range.is_some_and(|(a, _)| seg.start == a && cache.frames.len() as u64 == seg.read);
+                    if recorded && !cache.frames.is_empty() {
+                        cache.replaying = true;
+                        replay = 0;
+                        segment = None;
+                        if install(None).is_none() {
+                            return;
+                        }
+                        continue;
+                    }
+                    cache.frames.clear();
+                    let next = match spare.take() {
+                        Some((stdout, at, run)) => {
+                            let child = lock.lock().unwrap().spare.take();
+                            install(child).map(|()| Segment { stdout, start: at, read: 0, run })
+                        }
+                        None => start(loop_start),
+                    };
+                    let Some(next) = next else { return };
+                    segment = Some(next);
                     continue;
                 }
-                cache.frames.clear();
-                let next = match spare.take() {
-                    Some((stdout, at, run)) => {
-                        let child = lock.lock().unwrap().spare.take();
-                        install(child).map(|()| Segment { stdout, start: at, read: 0, run })
-                    }
-                    None => start(loop_start),
-                };
-                let Some(next) = next else { return };
-                segment = Some(next);
-                continue;
             }
         };
         let end = range.map(|(_, b)| b).or(decoder.duration);
         if !cache.replaying
             && spare.is_none()
             && end.is_some_and(|end| end - time < PRESPAWN_SECS)
-            && let Ok((child, stdout, run)) = decoder.spawn(loop_start)
+            && let Ok((child, stdout, run)) = decoder.spawn(loop_start, false)
         {
             let mut state = lock.lock().unwrap();
             kill(state.spare.replace(child));
@@ -862,9 +1250,9 @@ fn read_frames(shared: &(Mutex<PlayerState>, Condvar), decoder: &Decoder, segmen
 }
 
 /// Pacer thread: publishes queued frames when they're due, against a wall-clock anchor. Holds
-/// while the video is paused or [`proxy::busy`].
-fn pace(shared: &(Mutex<PlayerState>, Condvar), fps: f64, ctx: &egui::Context) {
-    let (lock, wake) = shared;
+/// while the video is paused, off-screen, or [`proxy::busy`].
+fn pace(shared: &SharedPlayer, fps: f64, ctx: &egui::Context) {
+    let (lock, wake, atomics) = shared;
     let frame_secs = 1.0 / fps;
     // Wall-clock instant at which video time `anchor.1` was (or is due to be) on screen. Frame 0
     // has already been shown by `open_video`.
@@ -889,7 +1277,7 @@ fn pace(shared: &(Mutex<PlayerState>, Condvar), fps: f64, ctx: &egui::Context) {
         let now = Instant::now();
         if cue == Cue::Seek {
             anchor = (now, time);
-        } else if state.paused {
+        } else if state.paused || !atomics.visible.load(Ordering::Acquire) {
             was_paused = true;
             state = wake.wait(state).unwrap();
             continue;
@@ -927,6 +1315,8 @@ fn pace(shared: &(Mutex<PlayerState>, Condvar), fps: f64, ctx: &egui::Context) {
         }
         state.latest = Some(frame.image);
         state.position = frame.time;
+        atomics.set_position(frame.time);
+        atomics.has_latest.store(true, Ordering::Release);
         published = now;
         drop(state);
         ctx.request_repaint();
