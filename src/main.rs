@@ -242,6 +242,12 @@ struct Board {
     /// Zoom requested by the toolbar's zoom buttons; applied (around the canvas center) in
     /// `board()`, which knows the canvas rect.
     zoom_to: Option<f32>,
+    /// The middle button went down, waiting for `board()` to decide whether that starts a pan.
+    /// Middle-button events are kept away from egui (see `raw_input_hook`), so no item, handle or
+    /// video control ever reacts to them.
+    middle_press: bool,
+    /// The middle button is held after being pressed on the board: pointer motion pans the view.
+    middle_panning: bool,
     /// Board coordinates at the center of the canvas, updated each frame by `board()`.
     view_center: Pos2,
     tx: Sender<Decoded>,
@@ -322,6 +328,8 @@ impl Default for Board {
             pan: Vec2::ZERO,
             zoom: 1.0,
             zoom_to: None,
+            middle_press: false,
+            middle_panning: false,
             view_center: Pos2::ZERO,
             tx,
             rx,
@@ -1042,7 +1050,7 @@ impl Board {
         let painter = ui.painter_at(canvas);
 
         // Coalesce frame-wide input queries into one lock acquisition.
-        let (now, shift, multi, hover_pos, latest_pos, zoom_factor, files_hovered, dropped) = ui.input(|i| {
+        let (now, shift, multi, hover_pos, latest_pos, pointer_delta, zoom_factor, files_hovered, dropped) = ui.input(|i| {
             let factor = i.zoom_delta() * (i.smooth_scroll_delta.y * ZOOM_SPEED).exp();
             let dropped: Vec<PathBuf> = if i.raw.dropped_files.is_empty() {
                 Vec::new()
@@ -1055,6 +1063,7 @@ impl Board {
                 i.modifiers.command,
                 i.pointer.hover_pos(),
                 i.pointer.latest_pos(),
+                i.pointer.delta(),
                 factor,
                 !i.raw.hovered_files.is_empty(),
                 dropped,
@@ -1065,6 +1074,14 @@ impl Board {
         // item loop, once this frame's arrow positions are known.
         if background.dragged() {
             self.pan += background.drag_delta();
+        }
+        // Middle button pans from anywhere on the board, items included. A press over the toolbar
+        // or a menu (another layer) doesn't start a pan.
+        if std::mem::take(&mut self.middle_press) {
+            self.middle_panning = ui.rect_contains_pointer(canvas);
+        }
+        if self.middle_panning {
+            self.pan += pointer_delta;
         }
 
         // Scroll wheel (or pinch / ctrl+scroll) zooms around the cursor. `rect_contains_pointer`
@@ -1838,11 +1855,30 @@ impl eframe::App for Board {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.board(ui));
+        if self.middle_panning {
+            // Set after the board so it wins over the items' resize cursors.
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
         self.toolbar_overlay(ui);
         self.dialogs(ui.ctx());
         self.errors.extend(clip::take_errors());
         clip_status(ui.ctx());
         compression_screen(ui.ctx());
+    }
+
+    /// Takes middle-button presses out of egui's input, so the board pans instead of a widget
+    /// under the pointer grabbing the drag.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        raw_input.events.retain(|event| match *event {
+            egui::Event::PointerButton { button: egui::PointerButton::Middle, pressed, .. } => {
+                self.middle_press = pressed;
+                if !pressed {
+                    self.middle_panning = false;
+                }
+                false
+            }
+            _ => true,
+        });
     }
 
     fn on_exit(&mut self) {
